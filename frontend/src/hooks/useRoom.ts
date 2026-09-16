@@ -45,6 +45,7 @@ interface UseRoomReturn {
   toggleReady: () => void;
   selectGame: (gameType: GameType) => void;
   startGame: () => void;
+  rematchGame: () => void;
 }
 
 export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvents> | null): UseRoomReturn {
@@ -194,6 +195,10 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     socket?.emit('game:start');
   }, [socket]);
 
+  const rematchGame = useCallback(() => {
+    socket?.emit('game:rematch');
+  }, [socket]);
+
   return {
     room,
     players,
@@ -208,5 +213,6 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     toggleReady,
     selectGame,
     startGame,
+    rematchGame,
   };
 }

@@ -274,50 +274,44 @@ export function registerSocketHandlers(io: IO): void {
         socket.emit('room:error', { message: 'Belum bisa mulai: minimal 2 pemain dan semua siap' });
         return;
       }
-      if (!roomData.gameType) {
-        socket.emit('room:error', { message: 'Pilih permainan dulu' });
-        return;
-      }
-      const engine = engines[roomData.gameType];
-      if (!engine) {
-        socket.emit('room:error', { message: 'Mesin permainan tidak tersedia' });
-        return;
-      }
-      // G1 (audit H2): per-game composition contract — Sea Battle with 3-4
-      // players used to start, leaving phantom members whose disconnect
-      // instantly forfeited the match to player1 (and leaked player2's grid
-      // to them). Reject with a player-facing message instead.
-      const compositionError = validateGameComposition(roomData.gameType, roomData.players.length);
-      if (compositionError) {
-        socket.emit('room:error', { message: compositionError });
+      const startError = validateGameStartRequirements(roomData);
+      if (startError) {
+        socket.emit('room:error', { message: startError });
         return;
       }
 
-      const playerOrder = roomData.players.map((p) => p.id);
-      const instance = createInstance(engine, roomData.id, playerOrder);
+      launchGame(io, roomData);
+    }));
 
-      GAMES.set(roomData.id, instance);
-      setRoomState(roomData.id, 'playing');
-
-      // Notify all players
-      io.to(roomData.id).emit('game:started', roomData.gameType);
-      // C1-followup (found by the L-4 integration test): the bare
-      // stateForClient call has no forPlayerId, and seaBattleView's anti-cheat
-      // guard throws for a missing id — safeHandler caught the throw, but the
-      // initial game:state never shipped and the first 'turn' emit below was
-      // skipped. Sea-battle must project per-player from the very first
-      // broadcast; shared-state games keep the room broadcast.
-      if (roomData.gameType === 'sea-battle') {
-        broadcastPerPlayerState(io, instance);
-      } else {
-        io.to(roomData.id).emit('game:state', stateForClient(instance.gameType, instance.state));
+    // WS-E: 1-click rematch from finished game
+    socket.on('game:rematch', safeHandler('game:rematch', socket, () => {
+      const roomData = findByPlayer(socket.id);
+      if (!roomData) {
+        socket.emit('room:error', { message: 'Kamu belum bergabung di ruang manapun' });
+        return;
+      }
+      if (roomData.hostId !== socket.id) {
+        socket.emit('room:error', { message: 'Hanya host yang bisa memulai rematch' });
+        return;
+      }
+      if (roomData.state !== 'finished') {
+        socket.emit('room:error', { message: 'Rematch hanya bisa dilakukan setelah game selesai' });
+        return;
+      }
+      const startError = validateGameStartRequirements(roomData);
+      if (startError) {
+        socket.emit('room:error', { message: startError });
+        return;
       }
 
-      // Notify whose turn it is
-      const currentPlayerId = instance.playerOrder[instance.currentTurnIndex];
-      if (currentPlayerId) {
-        io.to(roomData.id).emit('game:action', { type: 'turn', nextPlayerId: currentPlayerId });
+      // Set all players ready
+      for (const p of roomData.players) {
+        p.isReady = true;
       }
+      io.to(roomData.id).emit('player:update', roomData.players);
+
+      GAMES.delete(roomData.id);
+      launchGame(io, roomData);
     }));
 
     socket.on('game:action', safeHandler('game:action', socket, (data) => {
@@ -577,6 +571,43 @@ function broadcastPerPlayerState(io: IOServer, instance: NonNullable<ReturnType<
   for (const player of room.players) {
     const projection = stateForClient(instance.gameType, instance.state, player.id);
     io.to(player.id).emit('game:state', projection);
+  }
+}
+
+// WS-E: consolidated game start / rematch validation
+function validateGameStartRequirements(roomData: Room): string | null {
+  if (!roomData.gameType) return 'Pilih permainan dulu';
+  if (roomData.players.length < 2) return 'Minimal 2 pemain untuk memulai game';
+  const engine = engines[roomData.gameType];
+  if (!engine) return 'Mesin permainan tidak tersedia';
+  const compositionError = validateGameComposition(roomData.gameType, roomData.players.length);
+  if (compositionError) return compositionError;
+  return null;
+}
+
+// WS-E: launch a fresh game instance for game:start and game:rematch
+function launchGame(io: IO, roomData: Room): void {
+  const engine = engines[roomData.gameType!];
+  if (!engine) return;
+
+  const playerOrder = roomData.players.map((p) => p.id);
+  const instance = createInstance(engine, roomData.id, playerOrder);
+
+  GAMES.set(roomData.id, instance);
+  setRoomState(roomData.id, 'playing');
+
+  // Notify all players
+  io.to(roomData.id).emit('game:started', roomData.gameType!);
+  if (roomData.gameType === 'sea-battle') {
+    broadcastPerPlayerState(io, instance);
+  } else {
+    io.to(roomData.id).emit('game:state', stateForClient(instance.gameType, instance.state));
+  }
+
+  // Notify whose turn it is
+  const currentPlayerId = currentTurnPlayerId(instance);
+  if (currentPlayerId) {
+    io.to(roomData.id).emit('game:action', { type: 'turn', nextPlayerId: currentPlayerId });
   }
 }
 

@@ -95,6 +95,8 @@ export interface ClientToServerEvents {
   'player:ready': (data: { ready: boolean }) => void;
   'game:select': (data: { gameType: GameType }) => void;
   'game:start': () => void;
+  // WS-E: 1-click rematch from finished game
+  'game:rematch': () => void;
   'game:action': (data: GameAction) => void;
   'chat:message': (data: { text: string }) => void;
   'reaction:send': (data: { emoji: string }) => void;

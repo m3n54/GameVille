@@ -23,10 +23,12 @@ export default function RoomPage() {
   const params = useParams();
   const pin = params.pin as string;
   const { socket, connected, reconnecting } = useSocket();
-  const { room, players, myId, error, clearError, leaveRoom, toggleReady, selectGame, startGame, syncRoom, joinRoom, submitting } = useRoom(socket);
+  const { room, players, myId, error, clearError, leaveRoom, toggleReady, selectGame, startGame, rematchGame, syncRoom, joinRoom, submitting } = useRoom(socket);
   const [gameState, setGameState] = useState<unknown>(null);
   const [gameActive, setGameActive] = useState(false);
   const [gameWinner, setGameWinner] = useState<{ id: string; name: string } | null>(null);
+  const [gameSession, setGameSession] = useState(0);
+  const [isRematching, setIsRematching] = useState(false);
   // F9 fix: when the user pastes /room/[pin] but isn't a member yet (new socket,
   // new tab), room:sync fails silently and we should show a join form pre-filled
   // with the PIN, NOT redirect back to landing. Track a brief grace window
@@ -139,7 +141,11 @@ export default function RoomPage() {
     if (!socket) return;
 
     const onStarted = () => {
+      // WS-E: clear winner modal on rematch/restart and remount container cleanly
+      setGameWinner(null);
       setGameActive(true);
+      setIsRematching(false);
+      setGameSession((s) => s + 1);
     };
     const onState = (state: unknown) => {
       setGameState(state);
@@ -147,6 +153,7 @@ export default function RoomPage() {
     const onOver = (data: { winnerId: string; winnerName: string }) => {
       setGameWinner({ id: data.winnerId, name: data.winnerName });
       setGameActive(true);
+      setIsRematching(false);
     };
 
     socket.on('game:started', onStarted);
@@ -159,6 +166,12 @@ export default function RoomPage() {
       socket.off('game:over', onOver);
     };
   }, [socket]);
+
+  useEffect(() => {
+    if (error && isRematching) {
+      setIsRematching(false);
+    }
+  }, [error, isRematching]);
 
   const isHost = players.find(p => p.id === myId)?.isHost ?? false;
   const allReady = players.every(p => p.isReady) && players.length >= 2;
@@ -223,7 +236,7 @@ export default function RoomPage() {
     return (
       <div className="min-h-screen p-4 flex flex-col lg:flex-row gap-4">
         <ConnectionStatus reconnecting={reconnecting} />
-        <div className="flex-1">{renderGame()}</div>
+        <div key={gameSession} className="flex-1">{renderGame()}</div>
         <div className="w-full lg:w-80 space-y-4">
           <GameErrorBanner message={error} onDismiss={clearError} />
           <ChatBox socket={socket!} myNickname={myNickname} myId={myId} />
@@ -263,7 +276,30 @@ export default function RoomPage() {
                 );
               })()}
               <div className="space-y-3">
-                <Button onClick={() => { setGameWinner(null); setGameActive(false); }} className="w-full">
+                {error && (
+                  <div className="mb-2 text-sm text-red-600 bg-red-50 p-2.5 rounded-cute flex items-center justify-between text-left">
+                    <span>⚠️ {error}</span>
+                    <button onClick={clearError} className="text-xs font-bold text-red-500 hover:text-red-700 ml-2">✕</button>
+                  </div>
+                )}
+                {isHost ? (
+                  <Button
+                    onClick={() => {
+                      setIsRematching(true);
+                      rematchGame();
+                    }}
+                    disabled={isRematching}
+                    className="w-full"
+                  >
+                    {isRematching ? '⏳ Menyiapkan game...' : '🔁 Main Lagi'}
+                  </Button>
+                ) : (
+                  <div className="bg-cute-bg rounded-cute py-2.5 px-4 text-sm text-cute-muted flex items-center justify-center gap-2 animate-pulse">
+                    <span>⏳</span>
+                    <span>Menunggu host memulai ulang...</span>
+                  </div>
+                )}
+                <Button variant="secondary" onClick={() => { setGameWinner(null); setGameActive(false); }} className="w-full">
                   🔄 Kembali ke Lobby
                 </Button>
                 <Button variant="ghost" onClick={handleLeave} className="w-full">
