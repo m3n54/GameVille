@@ -52,6 +52,26 @@ function normalizeRemaining(remainingMs: unknown): number | null {
     : null;
 }
 
+function isSameSyncTurnMeta(a: SyncTurnMeta | null, b: SyncTurnMeta | null): boolean {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  return (
+    a.turnPlayerId === b.turnPlayerId &&
+    a.turnRemainingMs === b.turnRemainingMs &&
+    a.turnDurationMs === b.turnDurationMs
+  );
+}
+
+function cloneSyncTurnMeta(meta: SyncTurnMeta | null): SyncTurnMeta | null {
+  return meta == null
+    ? null
+    : {
+        turnPlayerId: meta.turnPlayerId,
+        turnRemainingMs: meta.turnRemainingMs,
+        turnDurationMs: meta.turnDurationMs,
+      };
+}
+
 export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
   const {
     socket,
@@ -95,7 +115,7 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasLiveTurnRef = useRef(false);
 
-  const prevSyncTurnRef = useRef<SyncTurnMeta | null>(initialSyncTurn);
+  const prevSyncTurnRef = useRef<SyncTurnMeta | null>(cloneSyncTurnMeta(initialSyncTurn));
   const prevGameStateRef = useRef<unknown>(initialGameState);
   const prevGameTypeRef = useRef<GameType | null>(gameType);
 
@@ -112,7 +132,7 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
 
   // Re-hydrate when initialSyncTurn or initialGameState arrives/changes after mount.
   useEffect(() => {
-    const syncChanged = initialSyncTurn !== prevSyncTurnRef.current;
+    const syncChanged = !isSameSyncTurnMeta(initialSyncTurn, prevSyncTurnRef.current);
     const stateChanged = initialGameState !== prevGameStateRef.current;
     const typeChanged = gameType !== prevGameTypeRef.current;
 
@@ -120,7 +140,7 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
       return;
     }
 
-    prevSyncTurnRef.current = initialSyncTurn;
+    prevSyncTurnRef.current = cloneSyncTurnMeta(initialSyncTurn);
     prevGameStateRef.current = initialGameState;
     prevGameTypeRef.current = gameType;
 
@@ -199,6 +219,7 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
     };
 
     const handleGameOver = () => {
+      hasLiveTurnRef.current = false;
       applyRemainingMs(null);
     };
 
@@ -224,6 +245,7 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
   // 250ms relative countdown; freezes on disconnect and stops immediately on game over.
   useEffect(() => {
     if (isGameOver) {
+      hasLiveTurnRef.current = false;
       deadlineRef.current = null;
       remainingMsRef.current = null;
       setRemainingMs(null);
