@@ -5,7 +5,8 @@ import { Socket } from 'socket.io-client';
 import { motion, AnimatePresence } from 'framer-motion';
 import Grid from './Grid';
 import Button from '@/components/ui/Button';
-import type { SeaBattlePlayerView, ServerToClientEvents, ClientToServerEvents } from '@/types';
+import type { SeaBattlePlayerView, Player, ServerToClientEvents, ClientToServerEvents } from '@/types';
+import { formatPlayerLabel } from '@/lib/turnUtils';
 
 interface Props {
   socket: Socket<ServerToClientEvents, ClientToServerEvents>;
@@ -13,6 +14,7 @@ interface Props {
   // L-5: stable self id from useRoom (match-by-nickname) — survives websocket
   // reconnects, unlike socket.id which changes on every reconnect.
   myId?: string | null;
+  players?: Player[];
 }
 
 // SB-1: the player's fleet specification — the server rebuilds type/hits
@@ -34,7 +36,12 @@ interface DraftShip {
 // C1: the server now sends each player their OWN projection (myGrid/enemyGrid/
 // myShips/enemySunkShips). The old client received both raw grids and stripped
 // enemy ships locally — pointless once the payload itself was the leak.
-export default function SeaBattleContainer({ socket, state: initial, myId: myIdProp }: Props) {
+export default function SeaBattleContainer({
+  socket,
+  state: initial,
+  myId: myIdProp,
+  players = [],
+}: Props) {
   const [gameState, setGameState] = useState<SeaBattlePlayerView | null>(initial);
   const [message, setMessage] = useState('');
   const [shotFeedback, setShotFeedback] = useState('');
@@ -47,6 +54,10 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
   const [setupHint, setSetupHint] = useState('');
   // H6: tracked timers so unmount clears them (no setState-on-unmount warnings).
   const timersRef = useRef<Set<number>>(new Set());
+  const playersRef = useRef<Player[]>(players);
+  useEffect(() => {
+    playersRef.current = players;
+  }, [players]);
   // L-5: prefer the stable prop; the socket.id fallback keeps the container
   // usable standalone (only valid until the first reconnect swaps the id).
   // socket.id is `string | undefined` in socket.io-client 4.8 — normalize to
@@ -123,7 +134,8 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
         if (action.nextPlayerId === myId) {
           setMessage('Giliranmu! Pilih target 🎯');
         } else {
-          setMessage('Menunggu giliran lawan...');
+          const nextPlayer = playersRef.current.find((p) => p.id === action.nextPlayerId);
+          setMessage(`Menunggu giliran ${formatPlayerLabel(nextPlayer, 'lawan')}...`);
         }
       }
 
@@ -256,6 +268,8 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
   const isMyTurn = !!gameState.currentTurn && gameState.currentTurn === myId;
   const isSetup = gameState.phase === 'setup';
   const isOver = gameState.phase === 'finished';
+  const opponent = myId ? players.find((p) => p.id !== myId) : undefined;
+  const opponentLabel = formatPlayerLabel(opponent, 'Lawan');
   // Setup-turn indicator: highlights "your turn to place" when both
   // conditions hold — game is in setup, and the engine's currentTurn
   // points at us. Sea-battle keeps state.currentTurn = player1 throughout
@@ -375,7 +389,12 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
 
         {/* Enemy grid */}
         <div className="text-center">
-          <h3 className="font-bold text-cute-text mb-2">🎯 Lawan</h3>
+          <h3 className="font-bold text-cute-text mb-2">
+            🎯 {opponentLabel}
+            {opponent?.disconnected && (
+              <span className="ml-2 text-xs font-semibold text-amber-600">⚡ Reconnect...</span>
+            )}
+          </h3>
           <Grid
             grid={enemyGrid}
             isOwn={false}

@@ -10,7 +10,8 @@ import Confetti from './Confetti';
 import { SLIDE_MAX_MS } from './usePawnAnim';
 import { buildSegments } from './paths';
 import type { Segment } from './types';
-import type { SnakesLaddersState, ServerToClientEvents, ClientToServerEvents } from '@/types';
+import type { SnakesLaddersState, Player, ServerToClientEvents, ClientToServerEvents } from '@/types';
+import { formatPlayerLabel } from '@/lib/turnUtils';
 
 interface Props {
   socket: Socket<ServerToClientEvents, ClientToServerEvents>;
@@ -18,6 +19,7 @@ interface Props {
   // L-5: stable self id from useRoom (match-by-nickname) — survives websocket
   // reconnects, unlike socket.id which changes on every reconnect.
   myId?: string | null;
+  players?: Player[];
 }
 
 // Server-emitted `game:action` payloads (event.data shape, not the client GameAction union).
@@ -41,7 +43,12 @@ const dispatchSfx = (kind: 'roll' | 'hop' | 'snake' | 'ladder' | 'win') => {
   window.dispatchEvent(new CustomEvent('gameville:sfx', { detail: kind }));
 };
 
-export default function SnakesLaddersContainer({ socket, state: initial, myId: myIdProp }: Props) {
+export default function SnakesLaddersContainer({
+  socket,
+  state: initial,
+  myId: myIdProp,
+  players: roomPlayers = [],
+}: Props) {
   const [gameState, setGameState] = useState<SnakesLaddersState | null>(initial);
   const [rolling, setRolling] = useState(false);
   const [message, setMessage] = useState('');
@@ -58,6 +65,10 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
   // pre-roll position without depending on gameState.players (which re-binds
   // the listener on every broadcast = 60+ cycles per game).
   const playersRef = useRef<SnakesLaddersState['players']>([]);
+  const roomPlayersRef = useRef<Player[]>(roomPlayers);
+  useEffect(() => {
+    roomPlayersRef.current = roomPlayers;
+  }, [roomPlayers]);
   // L-5: prefer the stable prop; the socket.id fallback keeps the container
   // usable standalone (only valid until the first reconnect swaps the id).
   // socket.id is `string | undefined` in socket.io-client 4.8 — normalize to
@@ -91,7 +102,8 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
         if (nextId === selfId) {
           setMessage('Giliranmu! Lempar dadu! 🎲');
         } else {
-          setMessage('Menunggu giliran pemain lain...');
+          const nextPlayer = roomPlayersRef.current.find((p) => p.id === nextId);
+          setMessage(`Menunggu giliran ${formatPlayerLabel(nextPlayer, 'pemain lain')}...`);
         }
         return;
       }
@@ -236,20 +248,29 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
     <div className="space-y-4">
       {/* Score board */}
       <div className="flex justify-center gap-4 flex-wrap">
-        {players.map((p, i) => (
-          <div
-            key={p.id}
-            className={`px-4 py-2 rounded-cute border-2 transition-all ${
-              i === safeCurrentTurn ? 'border-primary bg-pink-50 shadow-soft scale-105' : 'border-gray-100 bg-white'
-            }`}
-            style={{ borderColor: i === safeCurrentTurn ? p.color : undefined }}
-          >
-            <p className="font-bold text-sm" style={{ color: p.color }}>
-              {p.id === myId ? 'Kamu' : `Pemain ${i + 1}`}
-            </p>
-            <p className="text-xs text-cute-muted">Tile: {p.position + 1}</p>
-          </div>
-        ))}
+        {players.map((p, i) => {
+          const rp = roomPlayers.find((r) => r.id === p.id);
+          const isMe = p.id === myId;
+          return (
+            <div
+              key={p.id}
+              className={`px-4 py-2 rounded-cute border-2 transition-all ${
+                i === safeCurrentTurn ? 'border-primary bg-pink-50 shadow-soft scale-105' : 'border-gray-100 bg-white'
+              }`}
+              style={{ borderColor: i === safeCurrentTurn ? p.color : undefined }}
+            >
+              <p className="font-bold text-sm" style={{ color: p.color }}>
+                {rp ? `${rp.emoji} ${rp.nickname}${isMe ? ' (Kamu)' : ''}` : isMe ? 'Kamu' : `Pemain ${i + 1}`}
+              </p>
+              <p className="text-xs text-cute-muted">
+                Tile: {p.position + 1}
+                {rp?.disconnected && (
+                  <span className="ml-1.5 text-amber-600 font-semibold">⚡ Reconnect...</span>
+                )}
+              </p>
+            </div>
+          );
+        })}
       </div>
 
       {/* Message */}

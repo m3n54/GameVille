@@ -5,11 +5,13 @@ import { Socket } from 'socket.io-client';
 import { motion, AnimatePresence } from 'framer-motion';
 import MinesweeperGrid from './MinesweeperGrid';
 import { useGameTurn } from '@/hooks/useGameTurn';
+import { formatPlayerLabel } from '@/lib/turnUtils';
 import type {
   MinesweeperView,
   MinesweeperDifficulty,
   MinesweeperMode,
   GameAction,
+  Player,
   ServerToClientEvents,
   ClientToServerEvents,
 } from '@/types';
@@ -20,6 +22,8 @@ interface Props {
   // L-5: stable self id from useRoom (match-by-nickname) — survives websocket
   // reconnects, unlike socket.id which changes on every reconnect.
   myId?: string | null;
+  players?: Player[];
+  isHost?: boolean;
 }
 
 const DIFFICULTIES: { value: MinesweeperDifficulty; label: string; detail: string }[] = [
@@ -34,7 +38,13 @@ const MODES: { value: MinesweeperMode; label: string; detail: string }[] = [
   { value: 'tantangan', label: 'Tantangan', detail: 'Rangkaian selama aman' },
 ];
 
-export default function MinesweeperContainer({ socket, state: initial, myId: myIdProp }: Props) {
+export default function MinesweeperContainer({
+  socket,
+  state: initial,
+  myId: myIdProp,
+  players = [],
+  isHost = true,
+}: Props) {
   const [view, setView] = useState<MinesweeperView | null>(
     initial as MinesweeperView | null,
   );
@@ -206,6 +216,19 @@ export default function MinesweeperContainer({ socket, state: initial, myId: myI
   // `cells.length === 0` clause kept the config UI on screen forever even
   // after the server had accepted the board.
   if (!view || view.phase === 'config') {
+    if (!isHost) {
+      const hostPlayer = players.find((p) => p.isHost);
+      return (
+        <div className="max-w-md mx-auto bg-white rounded-cute shadow-soft p-8 text-center space-y-4">
+          <p className="text-2xl">💣</p>
+          <h2 className="text-xl font-bold text-cute-text">Minesweeper Co-op</h2>
+          <p className="text-cute-muted text-sm animate-pulse">
+            ⏳ Menunggu {formatPlayerLabel(hostPlayer, 'Host')} mengatur papan...
+          </p>
+        </div>
+      );
+    }
+
     return (
       <div className="max-w-md mx-auto space-y-6 text-center">
         <p className="text-2xl">💣</p>
@@ -334,6 +357,8 @@ export default function MinesweeperContainer({ socket, state: initial, myId: myI
   // snapshot-derived backstop) — it is needed by the callbacks below, which
   // are defined before the config early-return.
   const isOver = view.winner != null;
+  const activePlayerId = view.playerOrder?.[view.currentTurn];
+  const activePlayer = players.find((p) => p.id === activePlayerId);
 
   return (
     <div className="max-w-3xl mx-auto space-y-4">
@@ -348,7 +373,7 @@ export default function MinesweeperContainer({ socket, state: initial, myId: myI
               isMyTurn ? 'bg-success text-cute-text' : 'bg-gray-200 text-gray-500'
             }`}
           >
-            {isMyTurn ? 'Giliranmu!' : 'Giliran lawan'}
+            {isMyTurn ? 'Giliranmu!' : `Giliran ${formatPlayerLabel(activePlayer, 'rekan tim')}`}
           </span>
         )}
         <span

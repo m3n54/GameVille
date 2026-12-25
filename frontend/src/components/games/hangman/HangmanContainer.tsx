@@ -4,7 +4,8 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Socket } from 'socket.io-client';
 import { motion, AnimatePresence } from 'framer-motion';
 import HangmanDrawing from './HangmanDrawing';
-import type { HangmanState, ServerToClientEvents, ClientToServerEvents } from '@/types';
+import type { HangmanState, Player, ServerToClientEvents, ClientToServerEvents } from '@/types';
+import { formatPlayerLabel } from '@/lib/turnUtils';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
@@ -20,11 +21,19 @@ interface Props {
   // L-5: stable self id from useRoom (match-by-nickname) — survives websocket
   // reconnects, unlike socket.id which changes on every reconnect.
   myId?: string | null;
+  players?: Player[];
+  isHost?: boolean;
 }
 
 type Lang = 'id' | 'en';
 
-export default function HangmanContainer({ socket, state: initial, myId: myIdProp }: Props) {
+export default function HangmanContainer({
+  socket,
+  state: initial,
+  myId: myIdProp,
+  players = [],
+  isHost = true,
+}: Props) {
   const [gameState, setGameState] = useState<RuntimeHangmanState | null>(
     initial as RuntimeHangmanState | null,
   );
@@ -35,6 +44,10 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
   const [language, setLanguage] = useState<Lang>('id');
   // H6: tracked timers so unmount clears them (no setState-on-unmount warnings).
   const timersRef = useRef<Set<number>>(new Set());
+  const playersRef = useRef<Player[]>(players);
+  useEffect(() => {
+    playersRef.current = players;
+  }, [players]);
   // L-5: prefer the stable prop; the socket.id fallback keeps the container
   // usable standalone (only valid until the first reconnect swaps the id).
   // socket.id is `string | undefined` in socket.io-client 4.8 — normalize to
@@ -87,7 +100,8 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
         if (action.nextPlayerId === myId) {
           setMessage('Giliranmu! Tebak satu huruf');
         } else {
-          setMessage('Giliran pemain lain...');
+          const nextPlayer = playersRef.current.find((p) => p.id === action.nextPlayerId);
+          setMessage(`Giliran ${formatPlayerLabel(nextPlayer, 'pemain lain')}...`);
         }
       } else if (action.type === 'gameStart') {
         setCurrentPlayerId(action.firstTurnId ?? action.firstTurn ?? null);
@@ -159,6 +173,19 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
     (gameState.phase ?? 'config') === 'config' ||
     (gameState.wordLength ?? 0) === 0
   ) {
+    if (!isHost) {
+      const hostPlayer = players.find((p) => p.isHost);
+      return (
+        <div className="max-w-md mx-auto bg-white rounded-cute shadow-soft p-8 text-center space-y-4">
+          <p className="text-2xl">💀</p>
+          <h2 className="text-xl font-bold text-cute-text">Hangman Co-op</h2>
+          <p className="text-cute-muted text-sm animate-pulse">
+            ⏳ Menunggu {formatPlayerLabel(hostPlayer, 'Host')} memilih bahasa...
+          </p>
+        </div>
+      );
+    }
+
     return (
       <div className="max-w-md mx-auto space-y-6 text-center">
         <p className="text-2xl">💀</p>
@@ -201,6 +228,8 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
   const guessedLetters = gameState.guessedLetters || [];
   const correctLetters = gameState.correctLetters || [];
   const word = gameState.word;
+  const activeTurnPlayerId = currentPlayerId ?? gameState.playerOrder?.[gameState.currentTurn];
+  const activeTurnPlayer = players.find((p) => p.id === activeTurnPlayerId);
 
   return (
     <div className="max-w-2xl mx-auto space-y-6">
@@ -254,9 +283,9 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
           </p>
 
           {/* Debug: turn indicator */}
-          {!isOver && currentPlayerId != null && (
+          {!isOver && activeTurnPlayerId != null && (
             <p className="text-center text-xs text-cute-muted">
-              Giliran: {isMyTurn ? 'kamu' : 'pemain lain'}
+              Giliran: {isMyTurn ? 'kamu' : formatPlayerLabel(activeTurnPlayer, 'pemain lain')}
             </p>
           )}
         </div>
