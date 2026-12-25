@@ -4,6 +4,7 @@ import { useCallback, useRef, useSyncExternalStore, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { Socket } from 'socket.io-client';
 import type { Room, Player, GameType, ServerToClientEvents, ClientToServerEvents, RoomAck, SyncAck } from '@/types';
+import type { SyncTurnMeta } from '@/hooks/useTurnStatus';
 import {
   getRoomStoreState,
   setRoomStoreState,
@@ -47,7 +48,7 @@ interface UseRoomReturn {
   joinRoom: (pin: string, nickname: string, color: string, emoji: string) => void;
   syncRoom: (
     pin: string,
-    onGameState?: (state: unknown, turnPlayerId?: string) => void,
+    onGameState?: (state: unknown, turnMeta?: SyncTurnMeta) => void,
     onSettled?: (ok: boolean) => void,
   ) => void;
   leaveRoom: () => void;
@@ -172,7 +173,7 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   const syncRoom = useCallback(
     (
       pin: string,
-      onGameState?: (state: unknown, turnPlayerId?: string) => void,
+      onGameState?: (state: unknown, turnMeta?: SyncTurnMeta) => void,
       onSettled?: (ok: boolean) => void,
     ) => {
       if (!socket) {
@@ -191,7 +192,11 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
               myId: resolveMyId(response.room.players),
             });
             if (onGameState && response.gameState != null) {
-              onGameState(response.gameState, response.turnPlayerId);
+              onGameState(response.gameState, {
+                turnPlayerId: response.turnPlayerId,
+                turnRemainingMs: response.turnRemainingMs,
+                turnDurationMs: response.turnDurationMs,
+              });
             }
             onSettled?.(true);
           } else {

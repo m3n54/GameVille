@@ -12,6 +12,9 @@ import ChatBox from '@/components/room/ChatBox';
 import EmojiReactions from '@/components/room/EmojiReactions';
 import ConnectionStatus from '@/components/room/ConnectionStatus';
 import GameErrorBanner from '@/components/room/GameErrorBanner';
+import TurnStatusBar from '@/components/room/TurnStatusBar';
+import CopyRoomActions from '@/components/room/CopyRoomActions';
+import type { SyncTurnMeta } from '@/hooks/useTurnStatus';
 import dynamic from 'next/dynamic';
 import JoinRoom from '@/components/lobby/JoinRoom';
 import type { GameType, SnakesLaddersState, HangmanState, SeaBattlePlayerView, MinesweeperView } from '@/types';
@@ -27,6 +30,7 @@ export default function RoomPage() {
   const { socket, connected, reconnecting } = useSocket();
   const { room, players, myId, error, clearError, leaveRoom, returnToLobby, toggleReady, selectGame, startGame, rematchGame, syncRoom, joinRoom, submitting } = useRoom(socket);
   const [gameState, setGameState] = useState<unknown>(null);
+  const [syncTurnMeta, setSyncTurnMeta] = useState<SyncTurnMeta | null>(null);
   const [gameActive, setGameActive] = useState(false);
   const [gameWinner, setGameWinner] = useState<{ id: string; name: string } | null>(null);
   const [gameSession, setGameSession] = useState(0);
@@ -68,9 +72,10 @@ export default function RoomPage() {
     isSyncingRef.current = true;
     syncRoom(
       pin,
-      (state) => {
+      (state, turnMeta) => {
         if (state != null) {
           setGameState(state);
+          setSyncTurnMeta(turnMeta ?? null);
           setGameActive(true);
         }
       },
@@ -113,6 +118,7 @@ export default function RoomPage() {
     if (!prevConnected.current && connected && socket) {
       hasHydratedStateRef.current = false;
       setGameState(null);
+      setSyncTurnMeta(null);
       setGameActive(false);
       setGameWinner(null);
       setRoomNullThenSync();
@@ -127,9 +133,10 @@ export default function RoomPage() {
     isSyncingRef.current = true;
     syncRoom(
       pin,
-      (state) => {
+      (state, turnMeta) => {
         if (state != null) {
           setGameState(state);
+          setSyncTurnMeta(turnMeta ?? null);
           setGameActive(true);
         }
       },
@@ -149,6 +156,7 @@ export default function RoomPage() {
       // WS-E + P1-5: clear stale state & winner modal before remounting container
       hasHydratedStateRef.current = false;
       setGameState(null);
+      setSyncTurnMeta(null);
       setGameWinner(null);
       setGameActive(true);
       setIsRematching(false);
@@ -196,6 +204,7 @@ export default function RoomPage() {
     hasHydratedStateRef.current = false;
     setGameActive(false);
     setGameState(null);
+    setSyncTurnMeta(null);
     setGameWinner(null);
     leaveRoom();
   }, [leaveRoom]);
@@ -205,6 +214,7 @@ export default function RoomPage() {
     setGameWinner(null);
     setGameActive(false);
     setGameState(null);
+    setSyncTurnMeta(null);
     returnToLobby();
   }, [returnToLobby]);
 
@@ -242,13 +252,13 @@ export default function RoomPage() {
       // nickname against room.players via useRoom) down instead.
       switch (room.gameType) {
         case 'snakes-ladders':
-          return <SnakesLaddersContainer socket={socket!} state={gameState as SnakesLaddersState} myId={myId} />;
+          return <SnakesLaddersContainer socket={socket!} state={gameState as SnakesLaddersState} myId={myId} players={players} />;
         case 'hangman':
-          return <HangmanContainer socket={socket!} state={gameState as HangmanState} myId={myId} />;
+          return <HangmanContainer socket={socket!} state={gameState as HangmanState} myId={myId} players={players} isHost={isHost} />;
         case 'sea-battle':
-          return <SeaBattleContainer socket={socket!} state={gameState as SeaBattlePlayerView} myId={myId} />;
+          return <SeaBattleContainer socket={socket!} state={gameState as SeaBattlePlayerView} myId={myId} players={players} />;
         case 'minesweeper':
-          return <MinesweeperContainer socket={socket!} state={gameState as MinesweeperView} myId={myId} />;
+          return <MinesweeperContainer socket={socket!} state={gameState as MinesweeperView} myId={myId} players={players} isHost={isHost} />;
         default:
           return <p>Game tidak dikenal</p>;
       }
@@ -257,7 +267,19 @@ export default function RoomPage() {
     return (
       <div className="min-h-screen p-4 flex flex-col lg:flex-row gap-4">
         <ConnectionStatus reconnecting={reconnecting} />
-        <div key={gameSession} className="flex-1">{renderGame()}</div>
+        <div className="flex-1">
+          <TurnStatusBar
+            key={`turn-${gameSession}`}
+            socket={socket}
+            gameType={room.gameType}
+            initialGameState={gameState}
+            initialSyncTurn={syncTurnMeta}
+            players={players}
+            myId={myId}
+            isGameOver={gameWinner != null}
+          />
+          <div key={gameSession}>{renderGame()}</div>
+        </div>
         <div className="w-full lg:w-80 space-y-4">
           <GameErrorBanner message={error} onDismiss={clearError} />
           <ChatBox socket={socket!} myNickname={myNickname} myId={myId} />
@@ -347,18 +369,7 @@ export default function RoomPage() {
               <div className="flex items-center justify-between mb-4">
                 <div>
                   <h1 className="text-2xl font-bold text-cute-text">🎮 {room.name}</h1>
-                  <p className="text-cute-muted text-sm mt-1">
-                    Kode ruang: <span className="font-mono font-bold text-primary text-lg">{pin}</span>
-                    <button
-                      onClick={() => {
-                        navigator.clipboard?.writeText(window.location.href).catch(() => {});
-                      }}
-                      className="ml-2 text-secondary hover:text-blue-400 transition-colors"
-                      title="Salin link"
-                    >
-                      📋
-                    </button>
-                  </p>
+                  <CopyRoomActions pin={pin} />
                 </div>
               </div>
               <PlayerList players={players} myId={myId} />
