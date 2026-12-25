@@ -27,7 +27,3 @@ export function connectSocket() {
   if (!s.connected) s.connect();
   return s;
 }
-
-export function disconnectSocket() {
-  if (socket?.connected) socket.disconnect();
-}

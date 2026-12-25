@@ -1,7 +1,38 @@
+import { randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { Room, Player, GameType } from './types';
 
 const ROOMS = new Map<string, Room>();
+const PIN_TO_ROOM = new Map<string, string>();
+export const MAX_ROOMS = 1000;
+
+// Server-only reconnect tokens keyed by `${roomId}:${nickname}` (never broadcast
+// in Room/Player payloads). Proves seat ownership during room:sync reconnects.
+const SEAT_TOKENS = new Map<string, string>();
+
+function seatTokenKey(roomId: string, nickname: string): string {
+  return `${roomId}:${nickname.trim().toLowerCase()}`;
+}
+
+export function issueSeatToken(roomId: string, nickname: string): string {
+  const token = randomBytes(32).toString('hex');
+  SEAT_TOKENS.set(seatTokenKey(roomId, nickname), token);
+  return token;
+}
+
+export function verifySeatToken(roomId: string, nickname: string, candidate: unknown): boolean {
+  if (typeof candidate !== 'string' || candidate.length === 0) return false;
+  const expected = SEAT_TOKENS.get(seatTokenKey(roomId, nickname));
+  if (!expected || expected.length !== candidate.length) return false;
+  return timingSafeEqual(Buffer.from(expected), Buffer.from(candidate));
+}
+
+function clearRoomSeatTokens(roomId: string): void {
+  const prefix = `${roomId}:`;
+  for (const key of Array.from(SEAT_TOKENS.keys())) {
+    if (key.startsWith(prefix)) SEAT_TOKENS.delete(key);
+  }
+}
 
 // C2: socket→room O(1) index. Replaces the O(N×M) `Array.from(ROOMS.values())
 // .find(r => r.players.some(p => p.id === socketId))` scan that ran on every
@@ -70,7 +101,8 @@ export function clearPendingExit(socketId: string): void {
 // rooms (the join lock), but the mid-game rejoin needs to find a 'playing'
 // room by the PIN in the page URL.
 export function findRoomByPin(pin: string): Room | undefined {
-  return Array.from(ROOMS.values()).find(r => r.pin === pin);
+  const id = PIN_TO_ROOM.get(pin);
+  return id ? ROOMS.get(id) : undefined;
 }
 
 // R1: re-point the C2 index after a mid-game seat restore. The old socket is
@@ -121,17 +153,22 @@ export function validatePlayer(data: {
 }
 
 function generatePin(): string {
-  let pin: string;
-  do {
-    pin = Math.floor(100000 + Math.random() * 900000).toString();
-  } while (Array.from(ROOMS.values()).some(r => r.pin === pin && r.state !== 'finished'));
-  return pin;
+  if (ROOMS.size >= MAX_ROOMS) {
+    throw new Error('Server sedang penuh, coba lagi nanti');
+  }
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const pin = randomInt(100000, 1000000).toString();
+    if (!PIN_TO_ROOM.has(pin)) return pin;
+  }
+  throw new Error('Gagal membuat kode ruang, coba lagi');
 }
 
 export function createRoom(data: { name: string; nickname: string; color: string; emoji: string }, socketId: string): Room {
+  const cleanName = data.name.trim();
+  const cleanNickname = data.nickname.trim();
   const player: Player = {
     id: socketId,
-    nickname: data.nickname,
+    nickname: cleanNickname,
     color: data.color,
     emoji: data.emoji,
     isHost: true,
@@ -142,7 +179,7 @@ export function createRoom(data: { name: string; nickname: string; color: string
   const room: Room = {
     id: uuidv4(),
     pin: generatePin(),
-    name: data.name,
+    name: cleanName,
     gameType: null,
     hostId: socketId,
     players: [player],
@@ -151,6 +188,7 @@ export function createRoom(data: { name: string; nickname: string; color: string
   };
 
   ROOMS.set(room.id, room);
+  PIN_TO_ROOM.set(room.pin, room.id);
   SOCKET_TO_ROOM.set(socketId, room.id);
   return room;
 }
@@ -176,21 +214,25 @@ export function joinRoom(pin: string, data: { nickname: string; color: string; e
   // Defensive: if the index already maps this socket to this room, the
   // membership is in sync; return current state without pushing.
   if (SOCKET_TO_ROOM.get(socketId) === room.id) return { ok: true, room };
-  // M-1: reject a nickname another member already holds — duplicate ids in
-  // room.players broke player:update diffing, turn rotation, and reattach.
-  if (room.players.some(p => p.nickname === data.nickname)) {
+  const cleanNickname = data.nickname.trim();
+  // M-1: reject a nickname another member already holds (trimmed, case-insensitive)
+  if (room.players.some(p => p.nickname.trim().toLowerCase() === cleanNickname.toLowerCase())) {
     return { ok: false, error: 'Nickname sudah dipakai di ruang ini!' };
   }
 
+  // P1-2: if everyone left a finished room (preserved as empty 'waiting' for F9
+  // rejoin), promote the first returning player to host so the room never deadlocks.
+  const isFirst = room.players.length === 0;
   const player: Player = {
     id: socketId,
-    nickname: data.nickname,
+    nickname: cleanNickname,
     color: data.color,
     emoji: data.emoji,
-    isHost: false,
+    isHost: isFirst,
     isReady: false,
     joinedAt: Date.now(),
   };
+  if (isFirst) room.hostId = socketId;
 
   room.players.push(player);
   SOCKET_TO_ROOM.set(socketId, room.id);
@@ -204,8 +246,12 @@ export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player
   const index = room.players.findIndex(p => p.id === socketId);
   if (index === -1) return {};
 
+  const removed = room.players[index];
   room.players.splice(index, 1);
   SOCKET_TO_ROOM.delete(socketId);
+  if (removed) {
+    SEAT_TOKENS.delete(seatTokenKey(room.id, removed.nickname));
+  }
 
   // Assign new host if host left
   if (room.hostId === socketId && room.players.length > 0) {
@@ -228,6 +274,8 @@ export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player
       return { roomId: room.id };
     }
     ROOMS.delete(room.id);
+    if (PIN_TO_ROOM.get(room.pin) === room.id) PIN_TO_ROOM.delete(room.pin);
+    clearRoomSeatTokens(room.id);
     return { roomId: room.id };
   }
 
@@ -256,7 +304,11 @@ export function setGameType(socketId: string, gameType: GameType): Room | null {
   // game:action would resolve engines[room.gameType] to the new engine but
   // findGameForSocket would return the old instance — the new engine would
   // mutate the wrong state, then stateForClient would crash on a type mismatch.
-  if (room.state !== 'waiting') return null;
+  if (room.state === 'playing') return null;
+  if (room.state === 'finished') {
+    room.state = 'waiting';
+    for (const p of room.players) p.isReady = false;
+  }
 
   room.gameType = gameType;
   return room;
@@ -289,20 +341,13 @@ export function resetRoomForNewGame(roomId: string): Room | null {
   return room;
 }
 
-// C5: single source of truth for GameInstance cleanup. Called from EXACTLY
-// one place per game-over flow (broadcastGameOver in index.ts) and defensively
-// at the start of `game:start` to overwrite any stale entry. Direct calls
-// elsewhere risk duplicate deletes and inconsistent state transitions.
-export function clearGameInstance(roomId: string, GAMES: Map<string, unknown>): boolean {
-  return GAMES.delete(roomId);
-}
-
 export function getRoom(roomId: string): Room | undefined {
   return ROOMS.get(roomId);
 }
 
 export function findByPin(pin: string): Room | undefined {
-  return Array.from(ROOMS.values()).find(r => r.pin === pin && r.state === 'waiting');
+  const room = findRoomByPin(pin);
+  return room && room.state === 'waiting' ? room : undefined;
 }
 
 export function findByPlayer(socketId: string): Room | undefined {
@@ -333,20 +378,30 @@ export function findByPlayer(socketId: string): Room | undefined {
 // Only valid in 'waiting' rooms — mid-game re-attach would race with the
 // active engine (engine state references old player id in playerOrder etc).
 // Returns the updated room or null if no matching player was found.
-export function reattachPlayer(newSocketId: string, nickname: string, pin: string): { room: Room; player: Player } | null {
+export function reattachPlayer(
+  newSocketId: string,
+  nickname: string,
+  pin: string,
+  seatToken?: string,
+): { room: Room; player: Player; oldSocketId: string } | null {
   const room = findByPin(pin);
   if (!room) return null;
   if (room.state !== 'waiting') return null;
   const existing = room.players.find(p => p.nickname === nickname);
   if (!existing) return null;
+  if (!verifySeatToken(room.id, existing.nickname, seatToken)) return null;
+  const oldSocketId = existing.id;
   // If the old id is still in the index (e.g. a stale entry from a prior
   // socket that never had its leave handler run), clear it.
-  if (existing.id !== newSocketId) {
-    SOCKET_TO_ROOM.delete(existing.id);
+  if (oldSocketId !== newSocketId) {
+    SOCKET_TO_ROOM.delete(oldSocketId);
     existing.id = newSocketId;
+    if (room.hostId === oldSocketId) {
+      room.hostId = newSocketId;
+    }
   }
   SOCKET_TO_ROOM.set(newSocketId, room.id);
-  return { room, player: existing };
+  return { room, player: existing, oldSocketId };
 }
 
 export function listRooms(): Room[] {
@@ -354,5 +409,13 @@ export function listRooms(): Room[] {
 }
 
 export function deleteRoom(roomId: string): void {
+  const room = ROOMS.get(roomId);
+  if (room) {
+    for (const p of room.players) {
+      if (SOCKET_TO_ROOM.get(p.id) === roomId) SOCKET_TO_ROOM.delete(p.id);
+    }
+    if (PIN_TO_ROOM.get(room.pin) === roomId) PIN_TO_ROOM.delete(room.pin);
+  }
   ROOMS.delete(roomId);
+  clearRoomSeatTokens(roomId);
 }

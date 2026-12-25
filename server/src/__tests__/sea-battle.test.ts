@@ -265,4 +265,30 @@ describe('SeaBattleEngine placeShips (SB-1 manual placement)', () => {
     ];
     expect(engine.handleAction(state, 'p1', { type: 'placeShips', payload: { ships: gappy } }).events.some(e => e.type === 'error')).toBe(true);
   });
+
+  it('rejects autoPlace after already placed or outside setup (P1-8)', () => {
+    const state = makeInitialState();
+    const engine = new SeaBattleEngine();
+    engine.handleAction(state, 'p1', { type: 'autoPlace' });
+    const dup = engine.handleAction(state, 'p1', { type: 'autoPlace' });
+    expect(dup.events.some(e => e.type === 'error')).toBe(true);
+
+    engine.handleAction(state, 'p2', { type: 'autoPlace' });
+    expect(state.phase).toBe('playing');
+    const mid = engine.handleAction(state, 'p2', { type: 'autoPlace' });
+    expect(mid.events.some(e => e.type === 'error')).toBe(true);
+  });
+
+  it('preserves player2 board perspective at game over and rejects unauthorized viewer mid-game (P1-8)', () => {
+    const state = makeInitialState();
+    populateGrid(state, 'p1', [[0, 0]]);
+    populateGrid(state, 'p2', [[9, 9]]);
+    expect(() => seaBattleView(state, 'outsider')).toThrow(/unauthorized/);
+
+    state.winner = 'p1';
+    state.phase = 'finished';
+    const p2View = seaBattleView(state, 'p2');
+    expect(p2View.myGrid[9]![9]).toBe('S');
+    expect(p2View.enemyGrid[0]![0]).toBe('S');
+  });
 });

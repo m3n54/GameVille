@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { createServer } from 'http';
-import { Server as IOServer } from 'socket.io';
+import { Server } from 'socket.io';
+import type { IOServer } from '../broadcaster';
 import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 import { registerSocketHandlers } from '../socketHandlers';
 import {
@@ -23,7 +24,7 @@ import type { Room } from '../../../shared/types';
 // silently regress turn-timeout behavior.
 
 let httpServer: ReturnType<typeof createServer>;
-let io: InstanceType<typeof IOServer>;
+let io: IOServer;
 let port = 0;
 const clients: ClientSocket[] = [];
 const createdRooms: Room[] = [];
@@ -147,7 +148,7 @@ async function startMatch(gameType: 'snakes-ladders' | 'sea-battle' | 'minesweep
 
 beforeAll(async () => {
   httpServer = createServer();
-  io = new IOServer(httpServer, { cors: { origin: '*' } });
+  io = new Server(httpServer, { cors: { origin: '*' } });
   registerSocketHandlers(io);
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
   port = (httpServer.address() as { port: number }).port;
@@ -333,5 +334,21 @@ describe('TT-1: turn timeout synthetic actions (WS-D, audit M-5)', () => {
 
     expect(instance.lastActionAt).toBe(SYNTHETIC_NOW);
     expect(instance.lastActionAt).not.toBe(Date.now());
+  }, 15_000);
+
+  it('live game:action updates lastActionAt so active players are never falsely timed out (P0-3)', async () => {
+    const { host, roomId } = await startMatch('snakes-ladders');
+    const instance = GAMES.get(roomId);
+    if (!instance) throw new Error('GAMES entry missing');
+
+    // Age lastActionAt to just before timeout, then perform a real roll.
+    const staleAt = Date.now() - (TURN_TIMEOUT_MS - 5_000);
+    instance.lastActionAt = staleAt;
+
+    const diceEvt = waitForGameAction(host, 'diceResult');
+    host.emit('game:action', { type: 'roll' });
+    await diceEvt;
+
+    expect(instance.lastActionAt).toBeGreaterThan(staleAt);
   }, 15_000);
 });

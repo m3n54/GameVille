@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { createServer } from 'http';
-import { Server as IOServer } from 'socket.io';
+import { Server } from 'socket.io';
+import type { IOServer } from '../broadcaster';
 import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 import { registerSocketHandlers } from '../socketHandlers';
 import { validateIdentity, validatePlayer, deleteRoom, findByPin } from '../rooms';
@@ -15,7 +16,7 @@ import type { Room } from '../../../shared/types';
 // answers well-formed ones afterwards (liveness = a later room:create ack).
 
 let httpServer: ReturnType<typeof createServer>;
-let io: InstanceType<typeof IOServer>;
+let io: IOServer;
 let port = 0;
 const clients: ClientSocket[] = [];
 const createdRooms: Room[] = [];
@@ -67,7 +68,7 @@ async function createRoom(client: ClientSocket, nickname: string): Promise<Room>
 
 beforeAll(async () => {
   httpServer = createServer();
-  io = new IOServer(httpServer, { cors: { origin: '*' } });
+  io = new Server(httpServer, { cors: { origin: '*' } });
   registerSocketHandlers(io);
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
   port = (httpServer.address() as { port: number }).port;

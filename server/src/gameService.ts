@@ -1,12 +1,11 @@
-import type { Server } from 'socket.io';
 import { GameInstance, BaseGame } from './games/base';
 import { SnakesLaddersEngine } from './games/snakes-ladders';
 import { HangmanEngine, toHangmanView } from './games/hangman';
 import type { HangmanExtendedState } from './games/hangman';
 import { SeaBattleEngine, seaBattleView } from './games/sea-battle';
 import { MinesweeperEngine, toView } from './games/minesweeper';
-import { leaveRoom, setRoomState, getRoom, findByPlayer, listRooms, deleteRoom, markPendingExit, expirePendingExits, clearPendingExit } from './rooms';
-import type { ClientToServerEvents, ServerToClientEvents } from './types';
+import { leaveRoom, getRoom, findByPlayer, listRooms, deleteRoom, markPendingExit, expirePendingExits, clearPendingExit, resetRoomForNewGame } from './rooms';
+import { broadcastGameOver, dispatchEngineEvents, type IOServer } from './broadcaster';
 
 // === Domain layer (L2) ======================================================
 // All game-instance lifecycle logic lives here; index.ts stays transport-only.
@@ -30,37 +29,19 @@ export const engines: Record<string, BaseGame> = {
   'minesweeper': new MinesweeperEngine(),
 };
 
-type IO = Server<ClientToServerEvents, ServerToClientEvents>;
+type IO = IOServer;
 
-// TT-1 helpers: duplicated from socketHandlers (kept private there) so the
-// timeout dispatch can broadcast per-player sea-battle states + game-over
-// without inverting the domain/transport layering. The bodies match the
-// originals byte-for-byte — moving them here keeps processTimeouts testable
-// in isolation (no socketHandlers import cycle). If socketHandlers' originals
-// ever diverge, this copy MUST be updated alongside.
-function broadcastPerPlayerState(io: IO, instance: GameInstance): void {
-  const room = getRoom(instance.roomId);
+export function evictDisconnectedPlayers(io: IO, roomId: string): void {
+  const room = getRoom(roomId);
   if (!room) return;
-  for (const player of room.players) {
-    const projection = stateForClient(instance.gameType, instance.state, player.id);
-    io.to(player.id).emit('game:state', projection);
+  const ghosts = room.players.filter((p) => p.disconnected).map((p) => p.id);
+  if (ghosts.length === 0) return;
+  for (const ghostId of ghosts) {
+    clearPendingExit(ghostId);
+    leaveRoom(ghostId);
   }
-}
-
-function broadcastGameOver(io: IO, instance: GameInstance, winnerId: string): void {
-  io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-  const room = getRoom(instance.roomId);
-  let winnerName = 'Unknown';
-  if (winnerId === 'team') {
-    winnerName = 'Tim';
-  } else if (winnerId === 'none') {
-    winnerName = '-';
-  } else {
-    winnerName = room?.players.find((p) => p.id === winnerId)?.nickname ?? 'Unknown';
-  }
-  io.to(instance.roomId).emit('game:over', { winnerId, winnerName });
-  setRoomState(instance.roomId, 'finished');
-  GAMES.delete(instance.roomId);
+  const updated = getRoom(roomId);
+  io.to(roomId).emit('player:update', updated?.players ?? []);
 }
 
 // === Anti-cheat projection ==================================================
@@ -155,20 +136,21 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
     console.log(`[Room] ${result.roomId} new host: ${result.newHost.nickname}`);
   }
 
-  const game = GAMES.get(result.roomId);
-  if (!game) return;
-
+  // P1-2: check finished state BEFORE GAMES.get — broadcastGameOver already
+  // deleted the GAMES entry, so checking after `if (!game) return` made this
+  // branch dead code and left rooms stuck in 'finished'.
   if (room.state === 'finished') {
-    // C5: GameInstance was already deleted by broadcastGameOver (the single
-    // source of truth for GAMES cleanup). The room state is reset here so
-    // a player who left the winner modal can rejoin via the F9 rejoin form
-    // (rooms.ts:leaveRoom preserves finished rooms when empty). Broadcast
-    // the state change so any remaining members see the room re-open
-    // rather than staying stuck on the "Game selesai" overlay.
-    setRoomState(result.roomId, 'waiting');
-    io.to(result.roomId).emit('room:state', room);
+    const reset = resetRoomForNewGame(result.roomId);
+    GAMES.delete(result.roomId);
+    if (reset) {
+      io.to(result.roomId).emit('player:update', reset.players);
+      io.to(result.roomId).emit('room:state', reset);
+    }
     return;
   }
+
+  const game = GAMES.get(result.roomId);
+  if (!game) return;
 
   // Mid-game exit (immediate path; grace expiry lands here too via
   // processExpiredExits): prune the leaver so turns never rotate to a ghost.
@@ -191,12 +173,7 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
   if (outcome.gameOver) {
     const winnerState = game.state as { winner?: string | null };
     const wId = winnerState.winner ?? 'none';
-    const winnerName = wId === 'team' ? 'Tim'
-      : wId === 'none' ? '-'
-        : room.players.find((p) => p.id === wId)?.nickname ?? 'Unknown';
-    io.to(roomId).emit('game:over', { winnerId: wId, winnerName });
-    setRoomState(roomId, 'finished');
-    GAMES.delete(roomId); // forfeit ends the match — nothing left to keep
+    broadcastGameOver(io, game, wId, stateForClient, GAMES, (id) => evictDisconnectedPlayers(io, id));
   } else {
     io.to(roomId).emit('game:state', stateForClient(game.gameType, game.state));
     const nextId = computeNextTurnId(game);
@@ -304,12 +281,9 @@ export function processTimeouts(io: IO, now: number): void {
     const elapsed = now - (instance.lastActionAt ?? now);
     if (elapsed < TURN_TIMEOUT_MS) continue;
     if ((instance.state as { winner?: unknown })?.winner != null) continue;
-    // TT-1: minesweeper can sit in phase 'config' between game:start and the
-    // host submitting `config` — the engine then rejects every synthetic pass
-    // with a silent `error` event and `lastActionAt` resets, looping forever
-    // without ever advancing. Sea-battle guard already lives in the engine;
-    // minesweeper has no equivalent, so enforce here.
-    if (instance.gameType === 'minesweeper') {
+    // P2-1: skip games/phases that have no benign synthetic timeout action.
+    if (instance.gameType === 'hangman') continue;
+    if (instance.gameType === 'minesweeper' || instance.gameType === 'sea-battle') {
       const phase = (instance.state as { phase?: string })?.phase;
       if (phase !== 'playing') continue;
     }
@@ -345,57 +319,20 @@ export function processTimeouts(io: IO, now: number): void {
     // lastActionAt` is then predictable and boundary tests are valid.
     instance.lastActionAt = now;
 
-    // Reuse the canonical events pipeline — exactly what game:action does.
-    // Import cycle note: we inline a small version here rather than calling
-    // into socketHandlers, so the domain layer stays transport-free.
+    // Reuse the single canonical event dispatcher from broadcaster.ts.
     try {
-      for (const event of result.events) {
-        const isSeaBattle = instance.gameType === 'sea-battle';
-        switch (event.type) {
-          case 'diceResult':
-            io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-            io.to(instance.roomId).emit('game:action', { type: 'diceResult', ...event.data });
-            break;
-          case 'revealResult':
-          case 'flagToggled':
-          case 'correctGuess':
-          case 'wrongGuess':
-          case 'turnChange':
-            if (isSeaBattle) broadcastPerPlayerState(io, instance);
-            else io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-            io.to(instance.roomId).emit('game:action', event.type === 'turnChange' ? { type: 'turn', ...event.data } : { type: event.type, ...event.data });
-            break;
-          case 'gameOver':
-            broadcastGameOver(io, instance as never, event.data.winnerId as string);
-            break;
-          case 'fireResult':
-            broadcastPerPlayerState(io, instance);
-            io.to(instance.roomId).emit('game:action', { type: 'fireResult', ...event.data });
-            break;
-          case 'gameStart':
-            if (isSeaBattle) broadcastPerPlayerState(io, instance);
-            else io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-            io.to(instance.roomId).emit('game:action', { type: 'gameStart', ...event.data });
-            {
-              const firstTurn = (event.data.firstTurn ?? event.data.firstTurnId) as string | undefined;
-              if (firstTurn) io.to(instance.roomId).emit('game:action', { type: 'turn', nextPlayerId: firstTurn });
-            }
-            break;
-          case 'shipsPlaced':
-            broadcastPerPlayerState(io, instance);
-            io.to(instance.roomId).emit('game:action', { type: 'shipsPlaced', ...event.data });
-            break;
-          case 'error':
-            // Roll/pass synthetic failures MUST be silent — retrying on the
-            // next sweep is how we stall until the player returns.
-            break;
-        }
-      }
-      io.to(instance.roomId).emit('game:action', {
-        type: 'turnTimeout',
-        who: currentId,
-        timedOutAction: type,
+      dispatchEngineEvents(io, instance, result.events, {
+        projectState: stateForClient,
+        games: GAMES,
+        onAfterGameOver: (id) => evictDisconnectedPlayers(io, id),
       });
+      if (result.events.some((e) => e.type !== 'error')) {
+        io.to(instance.roomId).emit('game:action', {
+          type: 'turnTimeout',
+          who: currentId,
+          timedOutAction: type,
+        });
+      }
     } catch (err) {
       console.error(`[Timeout:${instance.gameType}] dispatch error`, err);
     }
@@ -424,11 +361,12 @@ function stopTimeoutSweeper(): void {
 // design — the server is single-instance on Render free tier.
 const rateBuckets = new Map<string, number[]>();
 
-// SV-H3: explicit per-socket cleanup hook so disconnecting clients free their
-// rate-limiter entries immediately rather than waiting for the 60s sweep.
+const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react'] as const;
+
+// P1-16: O(1) prefix deletes instead of O(N) full-Map key copy & scan.
 export function clearRateLimitsForSocket(socketId: string): void {
-  for (const key of Array.from(rateBuckets.keys())) {
-    if (key.endsWith(`:${socketId}`)) rateBuckets.delete(key);
+  for (const prefix of RATE_PREFIXES) {
+    rateBuckets.delete(`${prefix}:${socketId}`);
   }
 }
 
@@ -461,11 +399,17 @@ rateBucketSweeper.unref();
 // otherwise live forever. M-4: 'finished' rooms linger too when players sit on
 // the winner modal without leaving — same 2h TTL, plus a defensive GAMES
 // delete (broadcastGameOver normally removed the instance already).
+const PLAYING_MAX_IDLE_MS = 12 * 60 * 60 * 1000;
+
 export function sweepRooms(now: number): void {
   for (const room of listRooms()) {
-    // 'playing' rooms are never reaped, no matter how long a match runs.
-    if (room.state === 'playing') continue;
-    if (now - room.createdAt <= 2 * 60 * 60 * 1000) continue;
+    if (room.state === 'playing') {
+      const game = GAMES.get(room.id);
+      const lastActive = game?.lastActionAt ?? room.createdAt;
+      if (now - lastActive <= PLAYING_MAX_IDLE_MS) continue;
+    } else if (now - room.createdAt <= 2 * 60 * 60 * 1000) {
+      continue;
+    }
     GAMES.delete(room.id);
     deleteRoom(room.id);
     console.log(`[Sweeper] Removed stale ${room.state} room ${room.pin}`);
@@ -498,12 +442,9 @@ export function stopAllSweepers(): void {
 }
 
 export function findGameForSocket(socketId: string): GameInstance | null {
-  for (const [, instance] of GAMES) {
-    if (instance.playerOrder.includes(socketId)) return instance;
-  }
+  const room = findByPlayer(socketId);
+  if (!room) return null;
+  const instance = GAMES.get(room.id);
+  if (instance && instance.playerOrder.includes(socketId)) return instance;
   return null;
-}
-
-export function findRoomOf(socketId: string) {
-  return findByPlayer(socketId);
 }

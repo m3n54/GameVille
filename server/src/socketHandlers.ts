@@ -1,4 +1,3 @@
-import type { Server, Socket } from 'socket.io';
 import { createInstance, validateGameComposition } from './games/base';
 import {
   GAMES,
@@ -9,7 +8,15 @@ import {
   findGameForSocket,
   clearRateLimitsForSocket,
   renameEnginePlayerId,
+  computeNextTurnId,
+  evictDisconnectedPlayers,
 } from './gameService';
+import {
+  broadcastPerPlayerState,
+  dispatchEngineEvents,
+  type IOServer,
+  type GameSocket,
+} from './broadcaster';
 import {
   createRoom,
   joinRoom,
@@ -26,11 +33,12 @@ import {
   findRoomByPin,
   takePendingExitByNickname,
   rebindSocketIndex,
+  issueSeatToken,
+  verifySeatToken,
 } from './rooms';
-import type { ClientToServerEvents, ServerToClientEvents, GameType, Room } from './types';
+import type { GameType, Room } from './types';
 
-type IO = Server<ClientToServerEvents, ServerToClientEvents>;
-type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
+type IO = IOServer;
 
 // === S1: guarded listener registration (audit H1) ============================
 // socket.io invokes listeners inside process.nextTick WITHOUT a try/catch —
@@ -60,6 +68,20 @@ function safeHandler<A extends unknown[]>(
 // shared Room object is broadcast to every client).
 const GAME_TYPES: readonly GameType[] = ['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper'];
 
+function clientIpKey(socket: GameSocket): string | null {
+  if (process.env.VITEST) return null;
+  const raw = socket.handshake.address;
+  if (!raw || raw === '127.0.0.1' || raw === '::1' || raw === '::ffff:127.0.0.1') return null;
+  return raw;
+}
+
+function allowSocketAndIp(socket: GameSocket, bucket: string, maxPerSocket: number, maxPerIp: number, windowMs: number): boolean {
+  if (!allowEvent(`${bucket}:${socket.id}`, maxPerSocket, windowMs)) return false;
+  const ip = clientIpKey(socket);
+  if (ip && !allowEvent(`ip:${bucket}:${ip}`, maxPerIp, windowMs)) return false;
+  return true;
+}
+
 export function registerSocketHandlers(io: IO): void {
   io.on('connection', (socket) => {
     console.log(`[+] Player connected: ${socket.id}`);
@@ -67,17 +89,15 @@ export function registerSocketHandlers(io: IO): void {
     // === ROOM EVENTS ===
 
     socket.on('room:create', safeHandler('room:create', socket, (data, callback) => {
-      // FE-F1: respond via ack instead of a fire-and-forget emit + client-side
-      // socket.once() — the old pattern accumulated listeners across attempts.
+      if (typeof callback !== 'function') return;
       const ack = callback;
-      if (!ack) return;
 
       if (!data || typeof data !== 'object') {
         ack({ ok: false, error: 'Data tidak valid' });
         return;
       }
 
-      if (!allowEvent(`create:${socket.id}`, 5, 60_000)) {
+      if (!allowSocketAndIp(socket, 'create', 5, 20, 60_000)) {
         ack({ ok: false, error: 'Terlalu banyak percobaan. Coba lagi nanti.' });
         return;
       }
@@ -87,24 +107,39 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
 
-      const room = createRoom(data, socket.id);
+      // P1-1: prevent multi-room membership corruption on the singleton socket.
+      const prevRoom = findByPlayer(socket.id);
+      if (prevRoom) {
+        if (prevRoom.state === 'playing') {
+          ack({ ok: false, error: 'Keluar dari permainan aktif terlebih dahulu' });
+          return;
+        }
+        processPlayerExit(io, socket.id, { immediate: true });
+        socket.leave(prevRoom.id);
+      }
+
+      let room: Room;
+      try {
+        room = createRoom(data, socket.id);
+      } catch (err) {
+        ack({ ok: false, error: err instanceof Error ? err.message : 'Gagal membuat ruang' });
+        return;
+      }
+      const cleanNickname = data.nickname.trim();
+      const seatToken = issueSeatToken(room.id, cleanNickname);
       socket.join(room.id);
-      // SV-H4: remember the nickname on the socket so a later room:sync (after
-      // socket.id change due to reconnect) can re-attach to the same player
-      // record by name. The value is a client-declared string and only used
-      // for matching an existing player in the room — never trusted on its own.
-      (socket.data as { nickname?: string }).nickname = data.nickname;
-      (socket.data as { exited?: boolean }).exited = false;
-      ack({ ok: true, room });
-      console.log(`[Room] Created: ${room.pin} by ${data.nickname}`);
+      socket.data.nickname = cleanNickname;
+      socket.data.exited = false;
+      ack({ ok: true, room, seatToken });
+      console.log(`[Room] Created: ${room.pin} by ${cleanNickname}`);
     }));
 
     socket.on('room:join', safeHandler('room:join', socket, (data, callback) => {
+      if (typeof callback !== 'function') return;
       const ack = callback;
-      if (!ack) return;
 
       // M7: rate-limit joins to blunt PIN enumeration.
-      if (!allowEvent(`join:${socket.id}`, 10, 60_000)) {
+      if (!allowSocketAndIp(socket, 'join', 10, 40, 60_000)) {
         ack({ ok: false, error: 'Terlalu banyak percobaan. Coba lagi nanti.' });
         return;
       }
@@ -119,24 +154,43 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
 
-      // M-1: joinRoom now reports WHY it refused (bad PIN/full/in-progress vs.
-      // duplicate nickname) — the old `Room | null` forced one generic error
-      // for every failure, hiding "Nickname sudah dipakai" from the joiner.
+      // P1-1: leave any different room before joining the new one.
+      const prevRoom = findByPlayer(socket.id);
+      if (prevRoom && prevRoom.pin !== data.pin) {
+        if (prevRoom.state === 'playing') {
+          ack({ ok: false, error: 'Keluar dari permainan aktif terlebih dahulu' });
+          return;
+        }
+        processPlayerExit(io, socket.id, { immediate: true });
+        socket.leave(prevRoom.id);
+      }
+
       const result = joinRoom(data.pin, data, socket.id);
       if (!result.ok) {
         ack({ ok: false, error: result.error });
         return;
       }
       const room = result.room;
+      const cleanNickname = data.nickname.trim();
+      const seatToken = issueSeatToken(room.id, cleanNickname);
       socket.join(room.id);
-      // SV-H4: see comment in room:create. nicknames are used only to match an
-      // existing player on reconnect — they are never trusted to grant access.
-      (socket.data as { nickname?: string }).nickname = data.nickname;
-      (socket.data as { exited?: boolean }).exited = false;
-      ack({ ok: true, room });
+      socket.data.nickname = cleanNickname;
+      socket.data.exited = false;
+      ack({ ok: true, room, seatToken });
       // Single source of truth for membership: everyone gets the fresh list.
       io.to(room.id).emit('player:update', room.players);
-      console.log(`[Room] Joined: ${data.pin} by ${data.nickname}`);
+      console.log(`[Room] Joined: ${data.pin} by ${cleanNickname}`);
+    }));
+
+    socket.on('room:returnToLobby', safeHandler('room:returnToLobby', socket, () => {
+      const room = findByPlayer(socket.id);
+      if (!room || room.state !== 'finished') return;
+      const reset = resetRoomForNewGame(room.id);
+      GAMES.delete(room.id);
+      if (reset) {
+        io.to(room.id).emit('player:update', reset.players);
+        io.to(room.id).emit('room:state', reset);
+      }
     }));
 
     // Same shared exit path as disconnect — leaving via the button mid-game used
@@ -152,7 +206,8 @@ export function registerSocketHandlers(io: IO): void {
       const room = findByPlayer(socket.id);
       if (claimExit(socket)) processPlayerExit(io, socket.id, { immediate: true });
       if (room) socket.leave(room.id);
-      if (callback) callback({ ok: true });
+      socket.data.nickname = undefined;
+      if (typeof callback === 'function') callback({ ok: true });
     }));
 
     // Client asks for room state after navigation or reconnect (same membership).
@@ -170,39 +225,43 @@ export function registerSocketHandlers(io: IO): void {
       // S1: an omitted ack makes `callback(...)` below throw; refuse — there is
       // nobody to answer. Same for a missing/non-object payload (data.pin).
       if (typeof callback !== 'function') return;
+      if (!allowSocketAndIp(socket, 'sync', 15, 60, 60_000)) {
+        callback({ ok: false, error: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
       if (!data || typeof data !== 'object' || typeof data.pin !== 'string') {
         callback({ ok: false, error: 'Kode ruang tidak valid' });
         return;
       }
 
-      // R1: after a page reload BOTH the socket and its socket.data are new, so
-      // the identity must come from the payload (client's sessionStorage) when
-      // present; socket.data stays the fallback for reconnects on a live socket.
-      // A nickname alone never grants access — every rejoin path below still
-      // requires a matching member record / pending exit.
       const nickname = (typeof data.nickname === 'string' && data.nickname.length > 0
         ? data.nickname
         : undefined)
-        ?? (socket.data as { nickname?: string }).nickname;
+        ?? socket.data.nickname;
+      const seatToken = typeof data.seatToken === 'string' && data.seatToken.length > 0
+        ? data.seatToken
+        : undefined;
 
       let memberRoom = findByPlayer(socket.id);
       if ((!memberRoom || memberRoom.pin !== data.pin) && data.pin) {
-        if (nickname) {
-          const reattach = reattachPlayer(socket.id, nickname, data.pin);
+        if (nickname && seatToken) {
+          const reattach = reattachPlayer(socket.id, nickname, data.pin, seatToken);
           if (reattach) {
             memberRoom = reattach.room;
-            // Reset exit flag — a reconnected socket is a brand-new session.
-            (socket.data as { exited?: boolean }).exited = false;
+            if (reattach.oldSocketId !== socket.id) {
+              io.sockets.sockets.get(reattach.oldSocketId)?.leave(memberRoom.id);
+            }
+            socket.data.nickname = nickname;
+            socket.data.exited = false;
             socket.join(memberRoom.id);
             io.to(memberRoom.id).emit('player:update', memberRoom.players);
           }
         }
       }
-      // R1 (audit H-3): mid-game seat restore. Only runs when the membership
-      // paths above missed; on success the common ack code below replays the
-      // game snapshot + turn exactly like any other mid-game sync.
-      if ((!memberRoom || memberRoom.pin !== data.pin) && data.pin && nickname) {
-        const restored = restoreMidGameSeat(io, socket, data.pin, nickname);
+      // R1 (audit H-3): mid-game seat restore. Requires matching seatToken so
+      // another player cannot hijack a disconnected seat using public nicknames.
+      if ((!memberRoom || memberRoom.pin !== data.pin) && data.pin && nickname && seatToken) {
+        const restored = restoreMidGameSeat(io, socket, data.pin, nickname, seatToken);
         if (restored) memberRoom = restored;
       }
       if (!memberRoom || memberRoom.pin !== data.pin) {
@@ -219,7 +278,7 @@ export function registerSocketHandlers(io: IO): void {
       const engine = engines[memberRoom.gameType ?? ''];
       if (instance && engine && (memberRoom.state === 'playing' || memberRoom.state === 'finished')) {
         gameSnapshot = stateForClient(instance.gameType, instance.state, socket.id);
-        turnPlayerId = currentTurnPlayerId(instance);
+        turnPlayerId = computeNextTurnId(instance) ?? undefined;
       }
       callback({ ok: true, room: memberRoom, gameState: gameSnapshot, turnPlayerId });
     }));
@@ -245,23 +304,14 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
 
-      // H3: guard the room state — a double-clicked Mulai used to pass
-      // canStartGame twice and silently recreate/reset the live game.
       if (roomData.state !== 'waiting') {
-        // Allow restart from 'finished' — clear ready flags + drop the old
-        // GameInstance so the new start builds fresh state. The host can then
-        // click Mulai again to begin the next match in the same room.
         if (roomData.state === 'finished') {
-          const reset = resetRoomForNewGame(roomData.id);
-          // C5: defensive clear before overwrite. broadcastGameOver already
-          // deleted this entry on game-over, but a player may have left before
-          // the winner modal showed up, so we clear again before set() below.
+          // P1-3: transition 'finished' → 'waiting' and clear stale GAMES without
+          // wiping player readiness right before canStartGame() runs.
+          setRoomState(roomData.id, 'waiting');
           GAMES.delete(roomData.id);
-          if (reset) {
-            io.to(roomData.id).emit('player:update', reset.players);
-            io.to(roomData.id).emit('room:state', reset);
-          }
-          // Fall through to start the new game below
+          evictDisconnectedPlayers(io, roomData.id);
+          io.to(roomData.id).emit('room:state', roomData);
         } else {
           socket.emit('room:error', { message: 'Game sudah dimulai!' });
           return;
@@ -292,6 +342,16 @@ export function registerSocketHandlers(io: IO): void {
       }
       if (roomData.hostId !== socket.id) {
         socket.emit('room:error', { message: 'Hanya host yang bisa memulai rematch' });
+        return;
+      }
+      if (roomData.state === 'playing') {
+        socket.emit('room:error', { message: 'Rematch hanya bisa dilakukan setelah game selesai' });
+        return;
+      }
+      // P1-4: clear any grace-window disconnected ghosts before validating composition.
+      evictDisconnectedPlayers(io, roomData.id);
+      if (roomData.players.length < 2) {
+        socket.emit('room:error', { message: 'Minimal 2 pemain untuk memulai game' });
         return;
       }
       if (roomData.state !== 'finished') {
@@ -340,6 +400,18 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
 
+      // P2-1: 'pass' is only user-accessible in Minesweeper tantangan mode;
+      // sea-battle and minesweeper santai 'pass' are server-synthetic timeout only.
+      if (data.type === 'pass') {
+        const isMinesweeperTantangan =
+          instance.gameType === 'minesweeper' &&
+          (instance.state as { mode?: string }).mode === 'tantangan';
+        if (!isMinesweeperTantangan) {
+          socket.emit('room:error', { message: 'Aksi lewati giliran tidak tersedia pada mode ini' });
+          return;
+        }
+      }
+
       // H2: widen try/catch to cover BOTH engine.handleAction AND the events
       // dispatch loop — a throw in any event branch (e.g. stateForClient on a
       // half-mutated state) must not kill the worker or leave the client hanging.
@@ -347,95 +419,23 @@ export function registerSocketHandlers(io: IO): void {
       try {
         result = engine.handleAction(instance.state, socket.id, data);
         instance.state = result.newState;
+        if (result.events.some((e) => e.type !== 'error')) {
+          instance.lastActionAt = Date.now();
+        }
       } catch (err) {
         socket.emit('room:error', { message: 'Internal game error' });
         console.error('Game action error (engine):', err);
         return;
       }
 
-      // Process all events
+      // Process all events via the single canonical broadcaster dispatcher.
       try {
-        for (const event of result.events) {
-        const isSeaBattle = instance.gameType === 'sea-battle';
-        switch (event.type) {
-          case 'diceResult':
-            // Snakes-Ladders: state is the same for every viewer (no anti-cheat
-            // projection needed — players[] + currentTurn is shared). Stick
-            // with the io.to(room) broadcast.
-            // S2: the wire payload must carry the `type` discriminator — the
-            // old bare `event.data` emit meant SnakesLaddersContainer's
-            // `action.type === 'diceResult'` branch (hop animation, roll SFX)
-            // never ran; pawns silently teleported via the state broadcast.
-            io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-            io.to(instance.roomId).emit('game:action', { type: 'diceResult', ...event.data });
-            break;
-          case 'revealResult':
-          case 'flagToggled':
-          case 'correctGuess':
-          case 'wrongGuess':
-          case 'turnChange':
-            // Sea-battle: per-player projection required (anti-cheat). Other
-            // games: shared state, io.to() broadcast is fine.
-            if (isSeaBattle) {
-              broadcastPerPlayerState(io, instance);
-            } else {
-              io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-            }
-            io.to(instance.roomId).emit('game:action',
-              event.type === 'turnChange' ? { type: 'turn', ...event.data } : { type: event.type, ...event.data });
-            break;
-          case 'gameOver':
-            broadcastGameOver(io, instance, event.data.winnerId as string);
-            break;
-          case 'fireResult': {
-            // C4: per-player projection. Each room member must receive a
-            // stateForClient call with their OWN forPlayerId so anti-cheat
-            // projection (seaBattleView strips opponent 'S' markers) shows
-            // them their own view, not the shooter's. Previously the
-            // io.to() broadcast sent the shooter's projection to everyone
-            // and the socket.to() fallback used no forPlayerId, which made
-            // the non-shooter always see player1's perspective.
-            broadcastPerPlayerState(io, instance);
-            // L-4: the fireResult event itself now goes to the WHOLE room —
-            // the old socket.emit left the defender without hit/miss feedback
-            // for shots landing on THEIR board. Safe to broadcast: the payload
-            // ({playerId,row,col,hit,sunkShip}) leaks no ship positions; the
-            // 'H'/'M' mark is already visible in the defender's own enemy-grid
-            // projection.
-            io.to(instance.roomId).emit('game:action', { type: 'fireResult', ...event.data });
-            break;
-          }
-          case 'gameStart': {
-            // Minesweeper config uses firstTurnId; sea battle uses firstTurn
-            if (isSeaBattle) {
-              broadcastPerPlayerState(io, instance);
-            } else {
-              io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-            }
-            io.to(instance.roomId).emit('game:action', { type: 'gameStart', ...event.data });
-            const firstTurn = (event.data.firstTurn ?? event.data.firstTurnId) as string | undefined;
-            if (firstTurn) {
-              io.to(instance.roomId).emit('game:action', { type: 'turn', nextPlayerId: firstTurn });
-            }
-            break;
-          }
-          case 'shipsPlaced':
-            // Sea-battle MUST use per-player projection — the shared-state
-            // default leaks player1's ship positions as player2's "myShips"
-            // and breaks the auto-place button (player2 sees myShips already
-            // filled, button stays disabled). For other games this event is
-            // never emitted today, but the helper handles either case safely.
-            broadcastPerPlayerState(io, instance);
-            // SB-1: also announce the event itself — the FE shipsPlaced
-            // handler ("Lawan sudah menempatkan kapal...") was dead code
-            // because only the state broadcast shipped, never the action.
-            io.to(instance.roomId).emit('game:action', { type: 'shipsPlaced', ...event.data });
-            break;
-          case 'error':
-            socket.emit('room:error', event.data as { message: string });
-            break;
-        }
-      }
+        dispatchEngineEvents(io, instance, result.events, {
+          projectState: stateForClient,
+          games: GAMES,
+          actingSocket: socket,
+          onAfterGameOver: (id) => evictDisconnectedPlayers(io, id),
+        });
       } catch (err) {
         socket.emit('room:error', { message: 'Internal game error' });
         console.error('Game action error (events):', err);
@@ -511,9 +511,8 @@ export function registerSocketHandlers(io: IO): void {
 // room:leave) short-circuits instead of re-running the exit path against an
 // already-spliced room. Returns true on the first claim only.
 function claimExit(socket: GameSocket): boolean {
-  const data = socket.data as { exited?: boolean };
-  if (data.exited) return false;
-  data.exited = true;
+  if (socket.data.exited) return false;
+  socket.data.exited = true;
   return true;
 }
 
@@ -525,16 +524,28 @@ function claimExit(socket: GameSocket): boolean {
 // Renaming the id (room record, C2 index, instance.playerOrder, engine state)
 // is all that's needed: every engine resolves turns from flat ids, so no
 // engine logic changes.
-function restoreMidGameSeat(io: IOServer, socket: GameSocket, pin: string, nickname: string): Room | null {
+function restoreMidGameSeat(
+  io: IOServer,
+  socket: GameSocket,
+  pin: string,
+  nickname: string,
+  seatToken: string,
+): Room | null {
   const room = findRoomByPin(pin);
   if (!room || room.state !== 'playing') return null;
   const player = room.players.find((p) => p.nickname === nickname);
   if (!player) return null;
+  // Verify secret seat token BEFORE consuming the pending exit so a spoofed
+  // request cannot burn the legitimate player's recovery window.
+  if (!verifySeatToken(room.id, player.nickname, seatToken)) return null;
   const pending = takePendingExitByNickname(room.id, nickname);
   if (!pending) return null;
 
   const oldId = pending.socketId;
   player.id = socket.id;
+  if (room.hostId === oldId) {
+    room.hostId = socket.id;
+  }
   delete player.disconnected;
   // Old socket is gone: re-point the C2 index so findByPlayer(oldId) cannot
   // resurrect the seat (e.g. a late duplicate disconnect packet).
@@ -546,32 +557,11 @@ function restoreMidGameSeat(io: IOServer, socket: GameSocket, pin: string, nickn
     renameEnginePlayerId(instance.gameType, instance.state, oldId, socket.id);
   }
 
-  // Brand-new session — reset the C1 exit flag and tell the room the player
-  // is back (every client clears its "menyambung ulang…" indicator).
-  (socket.data as { exited?: boolean }).exited = false;
+  socket.data.nickname = nickname;
+  socket.data.exited = false;
   io.to(room.id).emit('player:update', room.players);
   console.log(`[Room] Mid-game rejoin: ${nickname} restored in ${room.pin}`);
   return room;
-}
-
-// Sea-battle needs per-player projections even within one broadcast tick:
-// the shooter sees the hit result immediately, the rest see the plain board.
-type IOServer = Server<ClientToServerEvents, ServerToClientEvents>;
-
-// Per-player state broadcast. Sea-Battle projection strips opponent ship
-// markers — every receiver MUST get a stateForClient call keyed to THEIR
-// OWN forPlayerId. The old `io.to(room).emit(stateForClient(...))` pattern
-// silently defaulted to player1's view for everyone, which is a cheat
-// (and broke ship placement UX — see plan bug #1: shipsPlaced broadcast
-// leaked player1's ship positions as player2's "myShips", disabling the
-// "Tempatkan Kapal" button for player2).
-function broadcastPerPlayerState(io: IOServer, instance: NonNullable<ReturnType<typeof findGameForSocket>>): void {
-  const room = getRoom(instance.roomId);
-  if (!room) return;
-  for (const player of room.players) {
-    const projection = stateForClient(instance.gameType, instance.state, player.id);
-    io.to(player.id).emit('game:state', projection);
-  }
 }
 
 // WS-E: consolidated game start / rematch validation
@@ -599,51 +589,16 @@ function launchGame(io: IO, roomData: Room): void {
   // Notify all players
   io.to(roomData.id).emit('game:started', roomData.gameType!);
   if (roomData.gameType === 'sea-battle') {
-    broadcastPerPlayerState(io, instance);
+    broadcastPerPlayerState(io, instance, stateForClient);
   } else {
     io.to(roomData.id).emit('game:state', stateForClient(instance.gameType, instance.state));
   }
 
   // Notify whose turn it is
-  const currentPlayerId = currentTurnPlayerId(instance);
+  const currentPlayerId = computeNextTurnId(instance);
   if (currentPlayerId) {
     io.to(roomData.id).emit('game:action', { type: 'turn', nextPlayerId: currentPlayerId });
   }
-}
-
-function broadcastGameOver(io: IOServer, instance: ReturnType<typeof findGameForSocket> & object, winnerId: string): void {
-  if (!instance) return;
-  io.to(instance.roomId).emit('game:state', stateForClient(instance.gameType, instance.state));
-  const room = getRoom(instance.roomId);
-  let winnerName = 'Unknown';
-  if (winnerId === 'team') {
-    winnerName = 'Tim';
-  } else if (winnerId === 'none') {
-    winnerName = '-';
-  } else {
-    winnerName = room?.players.find((p) => p.id === winnerId)?.nickname ?? 'Unknown';
-  }
-  io.to(instance.roomId).emit('game:over', { winnerId, winnerName });
-  setRoomState(instance.roomId, 'finished');
-  // C5: single source of truth for GameInstance cleanup. Replaces the
-  // scattered GAMES.delete() calls in gameService.ts:103, gameService.ts:130,
-  // and index.ts:224 — all paths now converge here.
-  GAMES.delete(instance.roomId);
-}
-
-function currentTurnPlayerId(instance: NonNullable<ReturnType<typeof findGameForSocket>>): string | undefined {
-  const s = instance.state as {
-    currentTurn?: number | string;
-    players?: { id: string }[];
-  };
-  // H1: always read from engine-owned state.currentTurn. The top-level
-  // instance.currentTurnIndex is set once at createInstance and is never
-  // updated when engines mutate state.currentTurn (post removePlayer/nextTurn).
-  // Fallback to it ONLY as last resort for legacy engines that lack
-  // state.currentTurn entirely.
-  if (typeof s.currentTurn === 'string') return s.currentTurn;
-  if (s.players && typeof s.currentTurn === 'number') return s.players[s.currentTurn]?.id;
-  return instance.playerOrder[instance.currentTurnIndex];
 }
 
 function findRoomOfSocket(socketId: string): string | null {

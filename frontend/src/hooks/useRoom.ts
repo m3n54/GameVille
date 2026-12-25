@@ -10,24 +10,29 @@ import {
   subscribeRoomStore,
 } from '@/lib/roomStore';
 
-// Identity persistence intentionally absent — CLAUDE.md: client-side sessionStorage
-// room/identity persistence produced frozen phantom rooms and was removed.
+// Lightweight per-tab identity & seat token (sessionStorage) so page reloads
+// can reclaim a room seat via room:sync without trusting public nicknames alone.
 const IDENTITY_KEY = 'gameville_identity';
 
-function saveIdentity(identity: { nickname: string; color: string; emoji: string }) {
+interface StoredIdentity {
+  nickname: string;
+  color: string;
+  emoji: string;
+  seatToken?: string;
+}
+
+function saveIdentity(identity: StoredIdentity) {
   try { sessionStorage.setItem(IDENTITY_KEY, JSON.stringify(identity)); } catch {}
 }
 
-function loadIdentity(): { nickname: string; color: string; emoji: string } | null {
+function loadIdentity(): StoredIdentity | null {
   try {
     const raw = sessionStorage.getItem(IDENTITY_KEY);
-    return raw ? (JSON.parse(raw) as { nickname: string; color: string; emoji: string }) : null;
+    return raw ? (JSON.parse(raw) as StoredIdentity) : null;
   } catch {
     return null;
   }
 }
-
-export type SyncResponse = SyncAck;
 
 interface UseRoomReturn {
   room: Room | null;
@@ -40,8 +45,13 @@ interface UseRoomReturn {
   submitting: boolean;
   createRoom: (name: string, nickname: string, color: string, emoji: string) => void;
   joinRoom: (pin: string, nickname: string, color: string, emoji: string) => void;
-  syncRoom: (pin: string, onGameState?: (state: unknown, turnPlayerId?: string) => void) => void;
+  syncRoom: (
+    pin: string,
+    onGameState?: (state: unknown, turnPlayerId?: string) => void,
+    onSettled?: (ok: boolean) => void,
+  ) => void;
   leaveRoom: () => void;
+  returnToLobby: () => void;
   toggleReady: () => void;
   selectGame: (gameType: GameType) => void;
   startGame: () => void;
@@ -60,42 +70,44 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   const players = room?.players ?? [];
 
   const myPlayerIdRef = useRef<string | null>(myId);
+  myPlayerIdRef.current = myId;
 
-  const recomputeMyId = useCallback((updatedPlayers: Player[]) => {
-    if (!socket) return;
+  const resolveMyId = useCallback((updatedPlayers: Player[]): string | null => {
+    if (!socket) return null;
     const identity = loadIdentity();
     const me = identity
-      ? updatedPlayers.find(p => p.nickname === identity.nickname)
+      ? updatedPlayers.find(p => p.nickname === identity.nickname.trim())
       : undefined;
     const resolved = me?.id ?? socket.id ?? null;
     myPlayerIdRef.current = resolved;
-    setRoomStoreState({ myId: resolved });
+    return resolved;
   }, [socket]);
 
-  // Keep server room state in sync (player list, ready, game selection)
-  // FE-H4: F8 fix — always off() by named handler reference. The old code
-  // called `socket.off('player:update')` with no handler, which removes EVERY
-  // listener for that event on the app-lifetime socket singleton — including
-  // any that the active game container (SnakesLadders, Hangman, etc.) had
-  // registered. Hoist to a named const so cleanup targets only this hook's
-  // listener.
   useEffect(() => {
     if (!socket) return;
     const onRoomState = (updated: Room) => {
-      setRoomStoreState({ room: updated });
-      recomputeMyId(updated.players);
+      setRoomStoreState({ room: updated, myId: resolveMyId(updated.players) });
     };
     const onPlayerUpdate = (updatedPlayers: Player[]) => {
-      setRoomStoreState((s) => (s.room ? { ...s, room: { ...s.room, players: updatedPlayers } } : s));
-      recomputeMyId(updatedPlayers);
+      const nextMyId = resolveMyId(updatedPlayers);
+      setRoomStoreState((s) =>
+        s.room
+          ? { room: { ...s.room, players: updatedPlayers }, myId: nextMyId }
+          : { myId: nextMyId },
+      );
+    };
+    const onDisconnect = () => {
+      setRoomStoreState({ submitting: false });
     };
     socket.on('room:state', onRoomState);
     socket.on('player:update', onPlayerUpdate);
+    socket.on('disconnect', onDisconnect);
     return () => {
       socket.off('room:state', onRoomState);
       socket.off('player:update', onPlayerUpdate);
+      socket.off('disconnect', onDisconnect);
     };
-  }, [socket, recomputeMyId]);
+  }, [socket, resolveMyId]);
 
   // FE-F7: the old global alert() popped a native dialog on EVERY room:error,
   // double-reporting alongside in-game banners and blocking the thread.
@@ -111,75 +123,97 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     };
   }, [socket]);
 
-  // FE-F1: response handling via ack callback instead of socket.once() — the
-  // once-handlers lived forever on the app-lifetime singleton and ALL fired
-  // together after failed attempts, double-pushing navigation / double rooms.
   const createRoom = useCallback((name: string, nickname: string, color: string, emoji: string) => {
     if (!socket) return;
-    saveIdentity({ nickname, color, emoji });
+    const cleanNick = nickname.trim();
+    saveIdentity({ nickname: cleanNick, color, emoji });
     setRoomStoreState({ error: null, submitting: true });
-    socket.emit('room:create', { name, nickname, color, emoji }, (res: RoomAck) => {
-      setRoomStoreState({ submitting: false });
-      if (res.ok && res.room) {
-        recomputeMyId(res.room.players);
-        setRoomStoreState({ room: res.room });
+    socket.timeout(10_000).emit('room:create', { name, nickname: cleanNick, color, emoji }, (err: Error | null, res?: RoomAck) => {
+      if (!err && res?.ok && res.room) {
+        saveIdentity({ nickname: cleanNick, color, emoji, seatToken: res.seatToken });
+        setRoomStoreState({
+          submitting: false,
+          room: res.room,
+          myId: resolveMyId(res.room.players),
+        });
         router.push(`/room/${res.room.pin}`);
       } else {
-        setRoomStoreState({ error: res.error ?? 'Gagal membuat ruang' });
+        setRoomStoreState({
+          submitting: false,
+          error: err ? 'Server tidak merespons. Coba lagi.' : (res?.error ?? 'Gagal membuat ruang'),
+        });
       }
     });
-  }, [socket, router, recomputeMyId]);
+  }, [socket, router, resolveMyId]);
 
   const joinRoom = useCallback((pin: string, nickname: string, color: string, emoji: string) => {
     if (!socket) return;
-    saveIdentity({ nickname, color, emoji });
+    const cleanNick = nickname.trim();
+    saveIdentity({ nickname: cleanNick, color, emoji });
     setRoomStoreState({ error: null, submitting: true });
-    socket.emit('room:join', { pin, nickname, color, emoji }, (res: RoomAck) => {
-      setRoomStoreState({ submitting: false });
-      if (res.ok && res.room) {
-        recomputeMyId(res.room.players);
-        setRoomStoreState({ room: res.room });
+    socket.timeout(10_000).emit('room:join', { pin, nickname: cleanNick, color, emoji }, (err: Error | null, res?: RoomAck) => {
+      if (!err && res?.ok && res.room) {
+        saveIdentity({ nickname: cleanNick, color, emoji, seatToken: res.seatToken });
+        setRoomStoreState({
+          submitting: false,
+          room: res.room,
+          myId: resolveMyId(res.room.players),
+        });
         router.push(`/room/${res.room.pin}`);
       } else {
-        setRoomStoreState({ error: res.error ?? 'Gagal masuk ruang' });
+        setRoomStoreState({
+          submitting: false,
+          error: err ? 'Server tidak merespons. Coba lagi.' : (res?.error ?? 'Gagal masuk ruang'),
+        });
       }
     });
-  }, [socket, router, recomputeMyId]);
+  }, [socket, router, resolveMyId]);
 
-  // After navigation or reconnect: same membership asks for room state by PIN.
-  // onGameState receives the replayed snapshot + whose turn it is mid-game.
-  // On failure (not a member), we do NOT redirect — /room/[pin] shows its own
-  // join form so the user can join from the URL they pasted. The old
-  // router.push('/') silently sent them back to landing and they clicked
-  // "Buat Ruang Baru" by mistake, creating a fresh room.
-  const syncRoom = useCallback((pin: string, onGameState?: (state: unknown, turnPlayerId?: string) => void) => {
-    if (!socket) return;
-    // R1 (audit H-3): after a page reload the socket AND its server-side
-    // socket.data are brand new — send the saved identity so the server can
-    // re-attach the member and restore a grace-window seat mid-game. A
-    // nickname alone never grants access; the server still verifies membership.
-    const nickname = loadIdentity()?.nickname ?? undefined;
-    socket.emit('room:sync', { pin, nickname }, (response: SyncAck) => {
-      if (response.ok && response.room) {
-        setRoomStoreState({ room: response.room });
-        recomputeMyId(response.room.players);
-        if (onGameState && response.gameState != null) {
-          onGameState(response.gameState, response.turnPlayerId);
-        }
+  const syncRoom = useCallback(
+    (
+      pin: string,
+      onGameState?: (state: unknown, turnPlayerId?: string) => void,
+      onSettled?: (ok: boolean) => void,
+    ) => {
+      if (!socket) {
+        onSettled?.(false);
+        return;
       }
-    });
-  }, [socket, recomputeMyId]);
+      const identity = loadIdentity();
+      const nickname = identity?.nickname ?? undefined;
+      const seatToken = identity?.seatToken ?? undefined;
+      socket
+        .timeout(10_000)
+        .emit('room:sync', { pin, nickname, seatToken }, (err: Error | null, response?: SyncAck) => {
+          if (!err && response?.ok && response.room) {
+            setRoomStoreState({
+              room: response.room,
+              myId: resolveMyId(response.room.players),
+            });
+            if (onGameState && response.gameState != null) {
+              onGameState(response.gameState, response.turnPlayerId);
+            }
+            onSettled?.(true);
+          } else {
+            onSettled?.(false);
+          }
+        });
+    },
+    [socket, resolveMyId],
+  );
 
   const leaveRoom = useCallback(() => {
     socket?.emit('room:leave');
-    // Clear the cached membership but stay on /room/[pin] — the page's F9 grace
-    // timer will detect !room && !myId and show the JoinRoom form pre-filled
-    // with the URL's PIN, so the user can re-join without re-typing it. The
-    // old `router.push('/')` silently sent them back to landing where they'd
-    // often click "Buat Ruang Baru" by mistake and create a fresh, separate
-    // room — see commit 128dbd0 for the original F9 fix.
     setRoomStoreState({ room: null, myId: null, error: null });
   }, [socket]);
+
+  const returnToLobby = useCallback(() => {
+    socket?.emit('room:returnToLobby');
+  }, [socket]);
+
+  const clearError = useCallback(() => {
+    setRoomStoreState({ error: null });
+  }, []);
 
   const toggleReady = useCallback(() => {
     if (!room) return;
@@ -205,11 +239,12 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     myId,
     error,
     submitting,
-    clearError: () => setRoomStoreState({ error: null }),
+    clearError,
     createRoom,
     joinRoom,
     syncRoom,
     leaveRoom,
+    returnToLobby,
     toggleReady,
     selectGame,
     startGame,

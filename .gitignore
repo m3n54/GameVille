@@ -6,3 +6,5 @@ dist/
 *.tsbuildinfo
 server/coverage/
 .freebuff/
+.worktrees/
+.superpowers/sdd/

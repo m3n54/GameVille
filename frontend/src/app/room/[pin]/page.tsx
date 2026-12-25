@@ -12,23 +12,26 @@ import ChatBox from '@/components/room/ChatBox';
 import EmojiReactions from '@/components/room/EmojiReactions';
 import ConnectionStatus from '@/components/room/ConnectionStatus';
 import GameErrorBanner from '@/components/room/GameErrorBanner';
+import dynamic from 'next/dynamic';
 import JoinRoom from '@/components/lobby/JoinRoom';
-import SnakesLaddersContainer from '@/components/games/snakes-ladders/SnakesLaddersContainer';
-import HangmanContainer from '@/components/games/hangman/HangmanContainer';
-import SeaBattleContainer from '@/components/games/sea-battle/SeaBattleContainer';
-import MinesweeperContainer from '@/components/games/minesweeper/MinesweeperContainer';
 import type { GameType, SnakesLaddersState, HangmanState, SeaBattlePlayerView, MinesweeperView } from '@/types';
+
+const SnakesLaddersContainer = dynamic(() => import('@/components/games/snakes-ladders/SnakesLaddersContainer'));
+const HangmanContainer = dynamic(() => import('@/components/games/hangman/HangmanContainer'));
+const SeaBattleContainer = dynamic(() => import('@/components/games/sea-battle/SeaBattleContainer'));
+const MinesweeperContainer = dynamic(() => import('@/components/games/minesweeper/MinesweeperContainer'));
 
 export default function RoomPage() {
   const params = useParams();
   const pin = params.pin as string;
   const { socket, connected, reconnecting } = useSocket();
-  const { room, players, myId, error, clearError, leaveRoom, toggleReady, selectGame, startGame, rematchGame, syncRoom, joinRoom, submitting } = useRoom(socket);
+  const { room, players, myId, error, clearError, leaveRoom, returnToLobby, toggleReady, selectGame, startGame, rematchGame, syncRoom, joinRoom, submitting } = useRoom(socket);
   const [gameState, setGameState] = useState<unknown>(null);
   const [gameActive, setGameActive] = useState(false);
   const [gameWinner, setGameWinner] = useState<{ id: string; name: string } | null>(null);
   const [gameSession, setGameSession] = useState(0);
   const [isRematching, setIsRematching] = useState(false);
+  const hasHydratedStateRef = useRef(false);
   // F9 fix: when the user pastes /room/[pin] but isn't a member yet (new socket,
   // new tab), room:sync fails silently and we should show a join form pre-filled
   // with the PIN, NOT redirect back to landing. Track a brief grace window
@@ -60,21 +63,22 @@ export default function RoomPage() {
   // late if F9's setTimeout already armed with the old `false` value.
   useEffect(() => {
     if (!socket || !connected) return;
-    if (room) return;
+    if (room && room.pin === pin) return;
     if (isSyncingRef.current) return; // H5: another effect already triggered sync
     isSyncingRef.current = true;
-    syncRoom(pin, (state) => {
-      isSyncingRef.current = false;
-      everHadRoomRef.current = true;
-      if (state != null) {
-        setGameState(state);
-        setGameActive(true);
-      }
-      // T1 (audit H4): the turnPlayerId CustomEvent relay was removed — nothing
-      // ever listened for it, and MinesweeperContainer now derives the turn
-      // from the snapshot's playerOrder[currentTurn] (the other games already
-      // read their turn from the replayed state).
-    });
+    syncRoom(
+      pin,
+      (state) => {
+        if (state != null) {
+          setGameState(state);
+          setGameActive(true);
+        }
+      },
+      (ok) => {
+        isSyncingRef.current = false;
+        if (ok) everHadRoomRef.current = true;
+      },
+    );
   }, [socket, connected, pin, room, syncRoom]);
 
   // F9 fix: if 1.5s after a successful socket connect we still have no room,
@@ -107,6 +111,7 @@ export default function RoomPage() {
   // socket.id. Re-sync immediately so membership + game state are restored.
   useEffect(() => {
     if (!prevConnected.current && connected && socket) {
+      hasHydratedStateRef.current = false;
       setGameState(null);
       setGameActive(false);
       setGameWinner(null);
@@ -120,19 +125,19 @@ export default function RoomPage() {
     // H5: skip if the mount-sync effect is already in flight.
     if (isSyncingRef.current) return;
     isSyncingRef.current = true;
-    // Clear local state first so the sync effect's `!room` gate re-runs.
-    // syncRoom itself re-fetches regardless; clearing avoids stale renders
-    // between reconnect and ack.
-    syncRoom(pin, (state) => {
-      isSyncingRef.current = false;
-      // Same gate as the mount effect — a reconnected member whose sync ack
-      // takes >1.5s must not see the F9 join form pop over their game.
-      everHadRoomRef.current = true;
-      if (state != null) {
-        setGameState(state);
-        setGameActive(true);
-      }
-    });
+    syncRoom(
+      pin,
+      (state) => {
+        if (state != null) {
+          setGameState(state);
+          setGameActive(true);
+        }
+      },
+      (ok) => {
+        isSyncingRef.current = false;
+        if (ok) everHadRoomRef.current = true;
+      },
+    );
   };
 
   // F8 fix: always off() by named handler — never off(eventName), which nukes
@@ -141,14 +146,21 @@ export default function RoomPage() {
     if (!socket) return;
 
     const onStarted = () => {
-      // WS-E: clear winner modal on rematch/restart and remount container cleanly
+      // WS-E + P1-5: clear stale state & winner modal before remounting container
+      hasHydratedStateRef.current = false;
+      setGameState(null);
       setGameWinner(null);
       setGameActive(true);
       setIsRematching(false);
       setGameSession((s) => s + 1);
     };
     const onState = (state: unknown) => {
-      setGameState(state);
+      // P1-16: only hydrate initial state per session — active containers own
+      // incremental game:state updates, avoiding full RoomPage re-renders per move.
+      if (!hasHydratedStateRef.current) {
+        hasHydratedStateRef.current = true;
+        setGameState(state);
+      }
     };
     const onOver = (data: { winnerId: string; winnerName: string }) => {
       setGameWinner({ id: data.winnerId, name: data.winnerName });
@@ -174,18 +186,27 @@ export default function RoomPage() {
   }, [error, isRematching]);
 
   const isHost = players.find(p => p.id === myId)?.isHost ?? false;
-  const allReady = players.every(p => p.isReady) && players.length >= 2;
+  // P1-15: match server's canStartGame — host is exempt from toggling ready.
+  const allReady = players.length >= 2 && players.every(p => p.isReady || p.isHost);
   const me = players.find(p => p.id === myId);
   const myNickname = me?.nickname ?? '';
 
-  // R5-2: leaveRoom clears the room store but the F9 grace timer gates on
-  // everHadRoomRef (set true on first successful sync) to avoid flashing the
-  // join form over a re-syncing member. After an explicit leave we want F9
-  // to fire so the user can re-join from the same URL — reset the ref here.
   const handleLeave = useCallback(() => {
     everHadRoomRef.current = false;
+    hasHydratedStateRef.current = false;
+    setGameActive(false);
+    setGameState(null);
+    setGameWinner(null);
     leaveRoom();
   }, [leaveRoom]);
+
+  const handleReturnToLobby = useCallback(() => {
+    hasHydratedStateRef.current = false;
+    setGameWinner(null);
+    setGameActive(false);
+    setGameState(null);
+    returnToLobby();
+  }, [returnToLobby]);
 
   if (!connected || !room || !myId) {
     // F9: paste-URL flow — show the join form instead of redirecting away.
@@ -299,7 +320,7 @@ export default function RoomPage() {
                     <span>Menunggu host memulai ulang...</span>
                   </div>
                 )}
-                <Button variant="secondary" onClick={() => { setGameWinner(null); setGameActive(false); }} className="w-full">
+                <Button variant="secondary" onClick={handleReturnToLobby} className="w-full">
                   🔄 Kembali ke Lobby
                 </Button>
                 <Button variant="ghost" onClick={handleLeave} className="w-full">
@@ -329,7 +350,9 @@ export default function RoomPage() {
                   <p className="text-cute-muted text-sm mt-1">
                     Kode ruang: <span className="font-mono font-bold text-primary text-lg">{pin}</span>
                     <button
-                      onClick={() => navigator.clipboard.writeText(window.location.href)}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(window.location.href).catch(() => {});
+                      }}
                       className="ml-2 text-secondary hover:text-blue-400 transition-colors"
                       title="Salin link"
                     >
@@ -358,7 +381,7 @@ export default function RoomPage() {
                       {g === 'snakes-ladders' ? '🐍 Ular Tangga' : g === 'hangman' ? '💀 Hangman' : g === 'sea-battle' ? '⚓ Sea Battle' : '💣 Minesweeper'}
                     </p>
                     <p className="text-sm text-cute-muted">
-                      {g === 'snakes-ladders' ? '2-4 pemain · Dadu 3D · Papan isometric' : g === 'hangman' ? '2-4 pemain · Tebak kata bareng-bareng' : g === 'sea-battle' ? '2 pemain · Perang kapal di grid' : '2 pemain · Co-op · Hindari bom bareng'}
+                      {g === 'snakes-ladders' ? '2-4 pemain · Dadu 2D · Papan Ular Tangga' : g === 'hangman' ? '2-4 pemain · Tebak kata bareng-bareng' : g === 'sea-battle' ? '2 pemain · Perang kapal di grid' : '2-4 pemain · Co-op · Hindari bom bareng'}
                     </p>
                   </button>
                 ))}

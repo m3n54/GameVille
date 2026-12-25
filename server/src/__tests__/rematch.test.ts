@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { createServer } from 'http';
-import { Server as IOServer } from 'socket.io';
+import { Server } from 'socket.io';
+import type { IOServer } from '../broadcaster';
 import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 import { registerSocketHandlers } from '../socketHandlers';
 import { deleteRoom, setRoomState, getRoom } from '../rooms';
@@ -18,7 +19,7 @@ import type { Room, Player, GameType, SeaBattlePlayerView } from '../../../share
 //   5. handles sea-battle rematch with per-player projection
 
 let httpServer: ReturnType<typeof createServer>;
-let io: InstanceType<typeof IOServer>;
+let io: IOServer;
 let port = 0;
 const clients: ClientSocket[] = [];
 const createdRooms: Room[] = [];
@@ -98,7 +99,7 @@ async function setupMatch(
 
 beforeAll(async () => {
   httpServer = createServer();
-  io = new IOServer(httpServer, { cors: { origin: '*' } });
+  io = new Server(httpServer, { cors: { origin: '*' } });
   registerSocketHandlers(io);
 
   await new Promise<void>((resolve) => {
@@ -325,5 +326,70 @@ describe('WS-E: 1-click rematch', () => {
 
     const err = await errorPromise;
     expect(err.message).toBe('Permainan ini hanya untuk 2 pemain');
+  });
+
+  it('room:returnToLobby resets finished room to waiting so host can switch game (P1-3)', async () => {
+    const host = connect();
+    const joiner = connect();
+    await Promise.all([waitForConnect(host), waitForConnect(joiner)]);
+
+    const room = await setupMatch(host, joiner, 'snakes-ladders');
+    setRoomState(room.id, 'finished');
+    GAMES.delete(room.id);
+
+    const stateBack = new Promise<Room>((resolve) => host.once('room:state', resolve));
+    host.emit('room:returnToLobby');
+    const reset = await stateBack;
+    expect(reset.state).toBe('waiting');
+
+    const selected = new Promise<Room>((resolve) => host.once('room:state', resolve));
+    host.emit('game:select', { gameType: 'hangman' });
+    const afterSelect = await selected;
+    expect(afterSelect.gameType).toBe('hangman');
+  });
+
+  it('evicts disconnected grace-window player on rematch (P1-4)', async () => {
+    const host = connect();
+    const joiner = connect();
+    await Promise.all([waitForConnect(host), waitForConnect(joiner)]);
+
+    const room = await setupMatch(host, joiner, 'snakes-ladders');
+    setRoomState(room.id, 'finished');
+    GAMES.delete(room.id);
+    // Mark joiner as disconnected (simulating leftover grace flag)
+    const liveRoom = getRoom(room.id)!;
+    liveRoom.players[1]!.disconnected = true;
+
+    const errPromise = new Promise<{ message: string }>((resolve) => host.once('room:error', resolve));
+    host.emit('game:rematch');
+    const err = await errPromise;
+    expect(err.message).toBe('Minimal 2 pemain untuk memulai game');
+    expect(getRoom(room.id)?.players).toHaveLength(1);
+  });
+
+  it('rejects client-sent pass in sea-battle and returns accurate turnPlayerId in room:sync for minesweeper (P1-10, P2-1)', async () => {
+    const host = connect();
+    const joiner = connect();
+    await Promise.all([waitForConnect(host), waitForConnect(joiner)]);
+
+    const room = await setupMatch(host, joiner, 'minesweeper');
+    const started = waitForGameAction(host, 'gameStart');
+    host.emit('game:action', { type: 'config', payload: { difficulty: 'mudah', mode: 'santai' } });
+    await started;
+
+    // Client-sent pass must be rejected in santai mode (P2-1)
+    const passErr = new Promise<{ message: string }>((resolve) => host.once('room:error', resolve));
+    host.emit('game:action', { type: 'pass' });
+    expect((await passErr).message).toContain('lewati giliran');
+
+    // Host reveals (0,0) → turn rotates to joiner (index 1)
+    const turnToJoiner = waitForGameAction(host, 'turn');
+    host.emit('game:action', { type: 'reveal', payload: { row: 0, col: 0 } });
+    await turnToJoiner;
+
+    // room:sync must report joiner.id (currentTurn=1), NOT host.id (index 0) (P1-10)
+    const sync = await onceAck<{ ok: boolean; turnPlayerId?: string }>(host, 'room:sync', { pin: room.pin });
+    expect(sync.ok).toBe(true);
+    expect(sync.turnPlayerId).toBe(joiner.id);
   });
 });

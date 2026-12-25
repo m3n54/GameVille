@@ -1,10 +1,10 @@
 'use client';
-import { useMemo } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import SnakeSVG from './SnakeSVG';
 import LadderSVG from './LadderSVG';
 import PawnSVG from './PawnSVG';
-import { tileToGridPos, tileCenter, GRID_SIZE, tileColor } from './boardUtils';
+import { tileToVisualPos, tileCenter, GRID_SIZE, tileColor } from './boardUtils';
 import { usePawnAnim } from './usePawnAnim';
 import type { Segment } from './types';
 
@@ -30,6 +30,7 @@ interface Props {
 
 const STACK_OFFSET_STEP_PX = 6;
 const PAWN_SIZE_PX = 30;
+const NOOP = () => {};
 
 function buildSpecialTileSet(
   snakes: [number, number][],
@@ -50,14 +51,18 @@ function buildSpecialTileSet(
 function PawnLayer({
   p,
   onTileEnter,
-  onComplete,
 }: {
   p: PlayerState;
-  onTileEnter: (tile: number, kind: 'walk' | 'sliding') => void;
-  onComplete: () => void;
+  onTileEnter?: (playerId: string, tile: number, kind: 'walk' | 'sliding') => void;
 }) {
-  const display = usePawnAnim(p.position, p.segments, onComplete, onTileEnter);
-  const { row, col } = tileToGridPos(display.tile);
+  const handleEnter = useCallback(
+    (tile: number, kind: 'walk' | 'sliding') => {
+      onTileEnter?.(p.id, tile, kind);
+    },
+    [onTileEnter, p.id],
+  );
+  const display = usePawnAnim(p.position, p.segments, NOOP, handleEnter);
+  const { row, col } = tileToVisualPos(display.tile);
   // Multi-pawn per tile: deterministic 2D diagonal slot via charCode mod. Socket.IO
   // ids are A-Za-z0-9_- — `parseInt(., 16)` was NaN ~70% of the time, breaking
   // CSS. charCodeAt always returns a number; mod 4 caps the visible offset.
@@ -76,8 +81,10 @@ function PawnLayer({
         transform: 'translate(-50%, -50%)',
         transition:
           display.phase === 'sliding'
-            ? 'left 0.5s cubic-bezier(0.4, 0, 0.2, 1), top 0.5s cubic-bezier(0.4, 0, 0.2, 1)'
-            : 'none',
+            ? 'left 0.25s linear, top 0.25s linear'
+            : display.phase === 'walking'
+              ? 'left 0.32s cubic-bezier(0.34, 1.25, 0.64, 1), top 0.32s cubic-bezier(0.34, 1.25, 0.64, 1)'
+              : 'none',
         zIndex: 20,
       }}
     >
@@ -86,13 +93,10 @@ function PawnLayer({
   );
 }
 
-export default function Board2D({
+function Board2D({
   players,
   snakes,
   ladders,
-  // currentTurn is received so the parent can derive visual state later (e.g.
-  // a turn indicator); Board2D itself doesn't need it now but the prop is part
-  // of the contract for future enhancements.
   currentTurn,
   glowTile = null,
   onTileEnter,
@@ -101,6 +105,29 @@ export default function Board2D({
   const specialTiles = useMemo(
     () => buildSpecialTileSet(snakes, ladders),
     [snakes, ladders],
+  );
+
+  const tileGrid = useMemo(
+    () =>
+      Array.from({ length: 100 }, (_, cellIdx) => {
+        const visualRow = Math.floor(cellIdx / GRID_SIZE);
+        const visualCol = cellIdx % GRID_SIZE;
+        const tileIdx = visualRow % 2 === 1
+          ? visualRow * GRID_SIZE + (GRID_SIZE - 1 - visualCol)
+          : visualRow * GRID_SIZE + visualCol;
+        const isSpecial = specialTiles.has(tileIdx);
+        const color = isSpecial ? '#FFE9A8' : tileColor(tileIdx);
+        return (
+          <div
+            key={tileIdx}
+            className="relative rounded-sm flex items-center justify-center text-[9px] font-bold text-cute-muted"
+            style={{ background: color }}
+          >
+            {tileIdx + 1}
+          </div>
+        );
+      }),
+    [specialTiles],
   );
 
   // Z-stack contract (T5 + R3):
@@ -125,21 +152,7 @@ export default function Board2D({
           zIndex: 10,
         }}
       >
-        {Array.from({ length: 100 }, (_, i) => {
-          const isSpecial = specialTiles.has(i);
-          const color = isSpecial
-            ? '#FFE9A8'
-            : tileColor(i);
-          return (
-            <div
-              key={i}
-              className="relative rounded-sm flex items-center justify-center text-[9px] font-bold text-cute-muted"
-              style={{ background: color }}
-            >
-              {i + 1}
-            </div>
-          );
-        })}
+        {tileGrid}
       </div>
       {/* SVG overlay — snakes & ladders */}
       <svg
@@ -173,14 +186,11 @@ export default function Board2D({
         <PawnLayer
           key={p.id}
           p={p}
-          onTileEnter={
-            onTileEnter
-              ? (tile, kind) => onTileEnter(p.id, tile, kind)
-              : () => {}
-          }
-          onComplete={() => {}}
+          onTileEnter={onTileEnter}
         />
       ))}
     </div>
   );
 }
+
+export default memo(Board2D);

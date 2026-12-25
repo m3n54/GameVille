@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { createServer } from 'http';
-import { Server as IOServer } from 'socket.io';
+import { Server } from 'socket.io';
+import type { IOServer } from '../broadcaster';
 import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 import { registerSocketHandlers } from '../socketHandlers';
 import { deleteRoom } from '../rooms';
@@ -21,7 +22,7 @@ import type { Room, Player, SnakesLaddersState, SyncAck } from '../../../shared/
 //      client claiming the same nickname (no pending exit → refused).
 
 let httpServer: ReturnType<typeof createServer>;
-let io: InstanceType<typeof IOServer>;
+let io: IOServer;
 let port = 0;
 const clients: ClientSocket[] = [];
 const createdRooms: Room[] = [];
@@ -62,27 +63,34 @@ function waitForGameAction(client: ClientSocket, type: string, timeoutMs = 5_000
   });
 }
 
-async function createRoom(client: ClientSocket, nickname: string): Promise<Room> {
-  const ack = await onceAck<{ ok: boolean; room?: Room }>(client, 'room:create', {
+async function createRoom(client: ClientSocket, nickname: string): Promise<{ room: Room; seatToken: string }> {
+  const ack = await onceAck<{ ok: boolean; room?: Room; seatToken?: string }>(client, 'room:create', {
     name: `Rejoin Room ${nickname}`,
     nickname,
     color: '#FF9BB5',
     emoji: '🦊',
   });
   expect(ack.ok).toBe(true);
+  expect(typeof ack.seatToken).toBe('string');
   const room = ack.room!;
   createdRooms.push(room);
-  return room;
+  return { room, seatToken: ack.seatToken! };
 }
 
 // Host + joiner in a started snakes-ladders match. Resolves once the opening
 // 'turn' broadcast reached the host (playerOrder[0] = host, the room creator).
-async function setupSnakesMatch(host: ClientSocket, joiner: ClientSocket, hostNick: string, joinerNick: string): Promise<Room> {
-  const room = await createRoom(host, hostNick);
-  const joinAck = await onceAck<{ ok: boolean }>(joiner, 'room:join', {
+async function setupSnakesMatch(
+  host: ClientSocket,
+  joiner: ClientSocket,
+  hostNick: string,
+  joinerNick: string,
+): Promise<{ room: Room; hostToken: string; joinerToken: string }> {
+  const { room, seatToken: hostToken } = await createRoom(host, hostNick);
+  const joinAck = await onceAck<{ ok: boolean; seatToken?: string }>(joiner, 'room:join', {
     pin: room.pin, nickname: joinerNick, color: '#A8D8EA', emoji: '🐢',
   });
   expect(joinAck.ok).toBe(true);
+  expect(typeof joinAck.seatToken).toBe('string');
   host.emit('player:ready', { ready: true });
   joiner.emit('player:ready', { ready: true });
   host.emit('game:select', { gameType: 'snakes-ladders' });
@@ -92,12 +100,12 @@ async function setupSnakesMatch(host: ClientSocket, joiner: ClientSocket, hostNi
   host.emit('game:start');
   const turnEvt = await firstTurn;
   expect(turnEvt.nextPlayerId).toBe(host.id);
-  return room;
+  return { room, hostToken, joinerToken: joinAck.seatToken! };
 }
 
 beforeAll(async () => {
   httpServer = createServer();
-  io = new IOServer(httpServer, { cors: { origin: '*' } });
+  io = new Server(httpServer, { cors: { origin: '*' } });
   registerSocketHandlers(io);
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
   port = (httpServer.address() as { port: number }).port;
@@ -122,13 +130,8 @@ describe('R1: grace-period disconnect + mid-game rejoin (audit H-3)', () => {
     const host = connect();
     const joiner = connect();
     for (const c of [host, joiner]) await waitForConnect(c);
-    const room = await setupSnakesMatch(host, joiner, 'rj-host', 'rj-joiner');
+    const { room, joinerToken } = await setupSnakesMatch(host, joiner, 'rj-host', 'rj-joiner');
 
-    // Disconnect mid-game → grace path: the joiner is flagged disconnected,
-    // the seat is NOT spliced (old id still present), and the 1v1 match must
-    // NOT be forfeited instantly (pre-R1 it ended right here).
-    // Capture the id BEFORE disconnecting — socket.io-client erases socket.id
-    // once the client is disconnected.
     const oldJoinerId = joiner.id;
     const flaggedUpdate = new Promise<Player[]>((resolve) => host.once('player:update', resolve));
     joiner.disconnect();
@@ -144,13 +147,22 @@ describe('R1: grace-period disconnect + mid-game rejoin (audit H-3)', () => {
     expect(gameOverFired).toBe(false);
     host.off('game:over', overSpy);
 
-    // A brand-new socket (page reload) reclaims the seat by nickname + pin.
-    // The clean player:update broadcast happens during sync handling, BEFORE
-    // the ack — attach the waiter first.
+    // An attacker without the secret seatToken must NOT hijack the grace seat
+    // and must NOT consume the pending exit.
+    const attacker = connect();
+    await waitForConnect(attacker);
+    const hijackAck = await onceAck<SyncAck>(attacker, 'room:sync', {
+      pin: room.pin, nickname: 'rj-joiner', seatToken: 'wrong-token',
+    });
+    expect(hijackAck.ok).toBe(false);
+
+    // Legitimate brand-new socket reclaims the seat using nickname + seatToken.
     const rejoiner = connect();
     await waitForConnect(rejoiner);
     const cleanUpdate = new Promise<Player[]>((resolve) => host.once('player:update', resolve));
-    const syncAck = await onceAck<SyncAck>(rejoiner, 'room:sync', { pin: room.pin, nickname: 'rj-joiner' });
+    const syncAck = await onceAck<SyncAck>(rejoiner, 'room:sync', {
+      pin: room.pin, nickname: 'rj-joiner', seatToken: joinerToken,
+    });
     expect(syncAck.ok).toBe(true);
     expect(syncAck.gameState).toBeTruthy();
     // Snapshot turn: nobody rolled yet, so the opening turn is still the host's.
@@ -188,7 +200,7 @@ describe('R1: grace-period disconnect + mid-game rejoin (audit H-3)', () => {
     const host = connect();
     const joiner = connect();
     for (const c of [host, joiner]) await waitForConnect(c);
-    const room = await setupSnakesMatch(host, joiner, 'gx-host', 'gx-joiner');
+    const { room } = await setupSnakesMatch(host, joiner, 'gx-host', 'gx-joiner');
 
     const flaggedUpdate = new Promise<Player[]>((resolve) => host.once('player:update', resolve));
     joiner.disconnect();
@@ -213,7 +225,7 @@ describe('R1: grace-period disconnect + mid-game rejoin (audit H-3)', () => {
     const host = connect();
     const joiner = connect();
     for (const c of [host, joiner]) await waitForConnect(c);
-    const room = await setupSnakesMatch(host, joiner, 'lv-host', 'lv-joiner');
+    await setupSnakesMatch(host, joiner, 'lv-host', 'lv-joiner');
 
     const gameOver = new Promise<{ winnerId: string; winnerName: string }>((resolve) =>
       host.once('game:over', resolve));
@@ -229,7 +241,7 @@ describe('R1: grace-period disconnect + mid-game rejoin (audit H-3)', () => {
     const host = connect();
     const joiner = connect();
     for (const c of [host, joiner]) await waitForConnect(c);
-    const room = await setupSnakesMatch(host, joiner, 'hj-host', 'hj-joiner');
+    const { room } = await setupSnakesMatch(host, joiner, 'hj-host', 'hj-joiner');
 
     // Match running, NO disconnect happened → no pending exit exists → a third
     // client claiming the joiner's nickname must be refused outright.
@@ -243,5 +255,73 @@ describe('R1: grace-period disconnect + mid-game rejoin (audit H-3)', () => {
     const synced = await onceAck<SyncAck>(host, 'room:sync', { pin: room.pin });
     expect(synced.ok).toBe(true);
     expect(synced.room?.players).toHaveLength(2);
+  }, 15_000);
+
+  it('refuses waiting-room seat hijack without seatToken and preserves hostId on host reconnect (P0-2)', async () => {
+    const host = connect();
+    const joiner = connect();
+    for (const c of [host, joiner]) await waitForConnect(c);
+    const { room, seatToken: hostToken } = await createRoom(host, 'hr-host');
+    await onceAck<{ ok: boolean }>(joiner, 'room:join', {
+      pin: room.pin, nickname: 'hr-joiner', color: '#A8D8EA', emoji: '🐢',
+    });
+
+    // Impostor without seatToken cannot hijack host in waiting room.
+    const impostor = connect();
+    await waitForConnect(impostor);
+    const badAck = await onceAck<SyncAck>(impostor, 'room:sync', { pin: room.pin, nickname: 'hr-host' });
+    expect(badAck.ok).toBe(false);
+
+    // Host reconnects on a new socket with valid seatToken → room.hostId updates.
+    const newHost = connect();
+    await waitForConnect(newHost);
+    const okAck = await onceAck<SyncAck>(newHost, 'room:sync', {
+      pin: room.pin, nickname: 'hr-host', seatToken: hostToken,
+    });
+    expect(okAck.ok).toBe(true);
+    expect(okAck.room?.hostId).toBe(newHost.id);
+
+    // Host-only game:select still works after reattach.
+    const stateUpdated = new Promise<Room>((resolve) => newHost.once('room:state', resolve));
+    newHost.emit('game:select', { gameType: 'hangman' });
+    const updated = await stateUpdated;
+    expect(updated.gameType).toBe('hangman');
+  }, 15_000);
+
+  it('updates room.hostId on mid-game host rejoin so host-only config succeeds (P0-2)', async () => {
+    const host = connect();
+    const joiner = connect();
+    for (const c of [host, joiner]) await waitForConnect(c);
+    const { room, seatToken: hostToken } = await createRoom(host, 'hm-host');
+    await onceAck<{ ok: boolean }>(joiner, 'room:join', {
+      pin: room.pin, nickname: 'hm-joiner', color: '#A8D8EA', emoji: '🐢',
+    });
+    host.emit('player:ready', { ready: true });
+    joiner.emit('player:ready', { ready: true });
+    host.emit('game:select', { gameType: 'minesweeper' });
+    await new Promise((r) => setTimeout(r, 150));
+
+    const started = new Promise<string>((resolve) => joiner.once('game:started', resolve));
+    host.emit('game:start');
+    expect(await started).toBe('minesweeper');
+
+    // Host drops mid-game (in config phase) and reconnects on a new socket.
+    const flaggedUpdate = new Promise<Player[]>((resolve) => joiner.once('player:update', resolve));
+    host.disconnect();
+    await flaggedUpdate;
+
+    const newHost = connect();
+    await waitForConnect(newHost);
+    const syncAck = await onceAck<SyncAck>(newHost, 'room:sync', {
+      pin: room.pin, nickname: 'hm-host', seatToken: hostToken,
+    });
+    expect(syncAck.ok).toBe(true);
+    expect(syncAck.room?.hostId).toBe(newHost.id);
+
+    // Host-only config action must now succeed instead of failing hostId check.
+    const gameStart = waitForGameAction(newHost, 'gameStart');
+    newHost.emit('game:action', { type: 'config', payload: { difficulty: 'mudah', mode: 'santai', bombMode: 'fixed' } });
+    const evt = await gameStart;
+    expect(evt.firstTurnId).toBe(newHost.id);
   }, 15_000);
 });

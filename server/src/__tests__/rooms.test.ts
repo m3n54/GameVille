@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { createRoom, joinRoom, setRoomState, getRoom, listRooms, deleteRoom } from '../rooms';
+import { createRoom, joinRoom, leaveRoom, setRoomState, getRoom, listRooms, deleteRoom } from '../rooms';
 import { sweepRooms } from '../gameService';
 
 // === M-1 / M-4 regression suite (pure domain layer) ==========================
@@ -94,5 +94,27 @@ describe('sweepRooms TTL (L1 waiting + M-4 finished)', () => {
     sweepRooms(Date.now() + 3 * 60 * 60 * 1000);
 
     expect(listRooms().some(r => r.id === playing.id)).toBe(true);
+  });
+
+  it('promotes first returning player to host when rejoining an emptied finished room (P1-2)', () => {
+    const room = createRoom(hostData('alice'), 'sock-a');
+    setRoomState(room.id, 'finished');
+    leaveRoom('sock-a');
+    expect(getRoom(room.id)?.state).toBe('waiting');
+    expect(getRoom(room.id)?.players).toHaveLength(0);
+
+    const rejoined = joinRoom(room.pin, joinData('bob'), 'sock-b');
+    expect(rejoined.ok).toBe(true);
+    if (rejoined.ok) {
+      expect(rejoined.room.hostId).toBe('sock-b');
+      expect(rejoined.room.players[0]?.isHost).toBe(true);
+    }
+  });
+
+  it('rejects trimmed case-insensitive duplicate nicknames (P2-2)', () => {
+    const room = createRoom(hostData('Alice'), 'sock-a');
+    const dup = joinRoom(room.pin, joinData(' alice '), 'sock-b');
+    expect(dup.ok).toBe(false);
+    if (!dup.ok) expect(dup.error).toBe('Nickname sudah dipakai di ruang ini!');
   });
 });

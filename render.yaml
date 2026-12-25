@@ -12,5 +12,5 @@ services:
       # by the server's `isOriginAllowed` matcher — covers every preview deployment
       # without enumerating each branch URL.
       - key: CORS_ORIGIN
-        value: https://gameville.vercel.app,https://*.vercel.app
+        value: https://game-ville-neon.vercel.app,https://*.vercel.app
     healthCheckPath: /health

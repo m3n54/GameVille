@@ -29,12 +29,9 @@ export interface GameInstance {
   roomId: string;
   gameType: GameType;
   state: unknown;
-  currentTurnIndex: number;
   playerOrder: string[]; // player IDs in turn order
-  winner: string | null;
-  // TT-1: timeout anti-AFK — updated on every successful handleAction and at
-  // game:start; swept every 10s; the timed-out player plays a synthetic action
-  // (roll/pass) so one AFK never freezes a room forever.
+  // TT-1: timeout anti-AFK — updated on every accepted game:action and at
+  // game:start; swept every 10s so one AFK never freezes a room forever.
   lastActionAt: number;
 }
 
@@ -42,29 +39,6 @@ export abstract class BaseGame {
   abstract gameType: GameType;
   abstract createInitialState(playerOrder: string[]): unknown;
   abstract handleAction(state: unknown, playerId: string, action: { type: string; payload?: unknown }): { newState: unknown; events: GameEvent[] };
-
-  createInstance(roomId: string, playerOrder: string[]): GameInstance {
-    return {
-      roomId,
-      gameType: this.gameType,
-      state: this.createInitialState(playerOrder),
-      currentTurnIndex: 0,
-      playerOrder,
-      winner: null,
-      lastActionAt: Date.now(),
-    };
-  }
-
-  getCurrentPlayerId(instance: GameInstance): string {
-    const id = instance.playerOrder[instance.currentTurnIndex];
-    // Invariant: turn index is always in-range — engine nextTurn never exceeds
-    // length. ! is safe here per gameService.computeNextTurnId semantics.
-    return id ?? '';
-  }
-
-  nextTurn(instance: GameInstance): void {
-    instance.currentTurnIndex = (instance.currentTurnIndex + 1) % instance.playerOrder.length;
-  }
 
   // Remove a disconnected player from the live game. Engines with richer state
   // (players array, turn rotation) override this; default only prunes playerOrder.
@@ -109,9 +83,7 @@ export function createInstance(engine: BaseGame, roomId: string, playerOrder: st
     roomId,
     gameType: engine.gameType,
     state: engine.createInitialState(playerOrder),
-    currentTurnIndex: 0,
     playerOrder,
-    winner: null,
     lastActionAt: Date.now(),
   };
 }

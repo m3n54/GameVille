@@ -37,7 +37,8 @@ interface DraftShip {
 export default function SeaBattleContainer({ socket, state: initial, myId: myIdProp }: Props) {
   const [gameState, setGameState] = useState<SeaBattlePlayerView | null>(initial);
   const [message, setMessage] = useState('');
-  const [lastShot, setLastShot] = useState<{ row: number; col: number } | null>(null);
+  const [shotFeedback, setShotFeedback] = useState('');
+  const [lastShot, setLastShot] = useState<{ row: number; col: number; byMe: boolean } | null>(null);
   // SB-1: draft ships live locally until Konfirmasi sends a single placeShips
   // action. The engine only accepts a complete valid fleet from an empty slot.
   const [draftShips, setDraftShips] = useState<DraftShip[]>([]);
@@ -100,19 +101,21 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
         sunkShip?: string | null;
       };
 
-      if (action.type === 'fireResult') {
-        setLastShot({ row: action.row!, col: action.col! });
+      if (action.type === 'fireResult' && typeof action.row === 'number' && typeof action.col === 'number') {
+        const byMe = action.playerId === myId;
+        setLastShot({ row: action.row, col: action.col, byMe });
         if (action.sunkShip) {
-          setMessage(`🔥 Kapal ${action.sunkShip} tenggelam!`);
+          setShotFeedback(byMe ? `🔥 Kapal ${action.sunkShip} lawan tenggelam!` : `💥 Kapal ${action.sunkShip}-mu tenggelam!`);
         } else if (action.hit) {
-          setMessage('🔥 Tembakan kena!');
+          setShotFeedback(byMe ? '🔥 Tembakan kena!' : '💥 Kapalmu kena tembak!');
         } else {
-          setMessage('💨 Meleset!');
+          setShotFeedback(byMe ? '💨 Meleset!' : '💨 Tembakan lawan meleset!');
         }
         const id = window.setTimeout(() => {
           setLastShot(null);
+          setShotFeedback('');
           timersRef.current.delete(id);
-        }, 1500);
+        }, 2000);
         timersRef.current.add(id);
       }
 
@@ -182,12 +185,20 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
       setSetupHint('Kapal diambil kembali — letakkan lagi dari daftar.');
       return;
     }
+    if (draftShips.length >= 5) {
+      setSetupHint('Semua 5 kapal sudah ditaruh — klik kapal di papan untuk memindahkan, atau klik Konfirmasi.');
+      return;
+    }
     if (selectedId == null) {
       setSetupHint('Pilih kapal dulu dari daftar di atas.');
       return;
     }
     const entry = FLEET.find((f) => f.id === selectedId);
     if (!entry) return;
+    if (draftShips.some((d) => d.fleetId === entry.id)) {
+      setSelectedId(null);
+      return;
+    }
     const cells: [number, number][] = [];
     for (let i = 0; i < entry.size; i++) {
       cells.push(orientation === 'H' ? [row, col + i] : [row + i, col]);
@@ -199,10 +210,10 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
     }
     const next = [...draftShips, { fleetId: entry.id, size: entry.size, cells }];
     setDraftShips(next);
-    // Two Cruisers share a size — keep the selection when another of the
-    // same size is still in the tray, otherwise clear so the hint prompts.
-    const stillHave = FLEET.some((f) => f.size === entry.size && !next.some((d) => d.fleetId === f.id));
-    setSelectedId(stillHave ? entry.id : null);
+    // P1-8: advance to the NEXT unplaced ship of the same size (e.g. c1 → c2),
+    // never keep the already-placed entry.id.
+    const nextOfSize = FLEET.find((f) => f.size === entry.size && !next.some((d) => d.fleetId === f.id));
+    setSelectedId(nextOfSize ? nextOfSize.id : null);
     setSetupHint('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [socket, draftShips, selectedId, orientation]);
@@ -255,8 +266,9 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
   // Opponent has placed when their side has any ships. Used to render a
   // confirmation hint so player2 knows they're racing player1, not alone.
   const enemyShipsPlaced = gameState.enemyShipsPlaced ?? 0;
-  // SB-1: own board is click-to-place while the local draft is incomplete.
-  const isDrafting = isSetup && !myShipsPlaced && draftShips.length < 5;
+  // SB-1 + P1-8: keep own board interactive throughout setup until confirmed
+  // so players can still click their 5th placed ship to pick it up and move it.
+  const isDrafting = isSetup && !myShipsPlaced;
   const previewGrid = isSetup && draftShips.length > 0
     ? myGrid.map((row, r) => row.map((cell, c) => draftShips.some((d) => d.cells.some(([dr, dc]) => dr === r && dc === c)) ? 'S' : cell))
     : myGrid;
@@ -266,7 +278,7 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
       {/* Status message */}
       <AnimatePresence mode="wait">
         <motion.div
-          key={isOver ? `over-${gameState.winner}` : message || 'waiting'}
+          key={isOver ? `over-${gameState.winner}` : (shotFeedback || message || 'waiting')}
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0 }}
@@ -276,8 +288,7 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
             ? gameState.winner === myId && gameState.winner !== null
               ? '🎉 Kamu Menang! Semua kapal lawan tenggelam!'
               : '😵 Kamu Kalah... Semua kapalmu tenggelam!'
-
-            : message || 'Menunggu...'}
+            : shotFeedback || message || 'Menunggu...'}
         </motion.div>
       </AnimatePresence>
 
@@ -331,7 +342,7 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
             </Button>
           )}
           {isMySetupTurn && !myShipsPlaced && (
-            <p className="text-sm font-semibold text-cute-primary">
+            <p className="text-sm font-semibold text-primary">
               ⏳ Giliranmu: tempatkan kapalmu!
             </p>
           )}
@@ -348,7 +359,14 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
         {/* My grid — click-to-place while drafting (SB-1) */}
         <div className="text-center">
           <h3 className="font-bold text-cute-text mb-2">⭐ Papanmu</h3>
-          <Grid grid={previewGrid} isOwn={true} showShips={true} onCellClick={isDrafting ? handleSetupClick : undefined} disabled={!isDrafting} />
+          <Grid
+            grid={previewGrid}
+            isOwn={true}
+            showShips={true}
+            onCellClick={isDrafting ? handleSetupClick : undefined}
+            lastShot={lastShot && !lastShot.byMe ? lastShot : null}
+            disabled={!isDrafting}
+          />
           <p className="text-xs text-cute-muted mt-1">
             Kapal:{' '}
             {myShips.map(s => s.type).join(', ') || (isDrafting ? `${draftShips.length}/5 ditaruh` : 'Belum ada')}
@@ -363,7 +381,7 @@ export default function SeaBattleContainer({ socket, state: initial, myId: myIdP
             isOwn={false}
             showShips={false}
             onCellClick={isMyTurn && !isSetup && !isOver ? fire : undefined}
-            lastShot={lastShot}
+            lastShot={lastShot && lastShot.byMe ? lastShot : null}
             disabled={!isMyTurn || isSetup || isOver}
           />
           <p className="text-xs text-cute-muted mt-1">

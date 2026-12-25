@@ -191,14 +191,28 @@ describe('Minesweeper first-click safety (C6)', () => {
 // --- T1 (audit H4): snapshot-only turn resolution -----------------------------
 
 describe('MinesweeperView projection carries playerOrder (T1/H4)', () => {
-  it('toView includes playerOrder on the null-grid (pre-first-reveal) path', () => {
-    // Mid-game recovery replays a snapshot with NO events. currentTurn is an
-    // index — without playerOrder in the view, no client can resolve whose
-    // turn index N is, and every UI deadlocks (isMyTurn false for all).
-    const state = makeState(); // grid still null
+  it('toView includes playerOrder on the null-grid config path', () => {
+    const state = makeState(); // phase='config', grid still null
     expect(state.grid).toBeNull();
     const view = toView(state);
     expect(view.cells).toEqual([]);
+    expect(view.playerOrder).toEqual(['p1', 'p2']);
+  });
+
+  it('toView returns full hidden rows×cols matrix when phase=playing and grid=null (P0-1)', () => {
+    const state = makeState();
+    const engine = new MinesweeperEngine();
+    const cfg = engine.handleAction(state, 'p1', {
+      type: 'config',
+      payload: { difficulty: 'sedang', bombMode: 'fixed' },
+    });
+    expect(cfg.newState.phase).toBe('playing');
+    expect(cfg.newState.grid).toBeNull();
+
+    const view = toView(cfg.newState);
+    expect(view.cells).toHaveLength(10);
+    expect(view.cells[0]).toHaveLength(10);
+    expect(view.cells.every((row) => row.every((c) => c.state === 'hidden' && c.adjacent === 0))).toBe(true);
     expect(view.playerOrder).toEqual(['p1', 'p2']);
   });
 
@@ -286,5 +300,66 @@ describe('Minesweeper degenerate bomb placement (M-6)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('Minesweeper P1-11 & P2-3 validation and explosion view regressions', () => {
+  it('ignores prototype keys like constructor for difficulty (P1-11)', () => {
+    const state = makeState();
+    const engine = new MinesweeperEngine();
+    const res = engine.handleAction(state, 'p1', {
+      type: 'config',
+      payload: { difficulty: 'constructor', bombMode: 'fixed' },
+    });
+    expect(res.events.some(e => e.type === 'error')).toBe(false);
+    expect(res.newState.difficulty).toBe('sedang');
+  });
+
+  it('rejects fractional and NaN reveal coordinates without generating the grid (P1-11)', () => {
+    const state = makeState();
+    const engine = new MinesweeperEngine();
+    engine.handleAction(state, 'p1', { type: 'config', payload: { difficulty: 'sedang' } });
+
+    const frac = engine.handleAction(state, 'p1', { type: 'reveal', payload: { row: 1.5, col: 1.5 } });
+    expect(frac.events.some(e => e.type === 'error')).toBe(true);
+    expect(frac.newState.grid).toBeNull();
+
+    const nan = engine.handleAction(state, 'p1', { type: 'reveal', payload: { row: Number.NaN, col: 0 } });
+    expect(nan.events.some(e => e.type === 'error')).toBe(true);
+    expect(nan.newState.grid).toBeNull();
+  });
+
+  it('rejects NaN customBombCount (P1-11)', () => {
+    const state = makeState();
+    const engine = new MinesweeperEngine();
+    const res = engine.handleAction(state, 'p1', {
+      type: 'config',
+      payload: { difficulty: 'sedang', bombMode: 'custom', customBombCount: Number.NaN },
+    });
+    expect(res.events.some(e => e.type === 'error')).toBe(true);
+  });
+
+  it('marks only the clicked bomb as exploded:true on boom (P2-3)', () => {
+    const state = makeState();
+    const engine = new MinesweeperEngine();
+    engine.handleAction(state, 'p1', { type: 'config', payload: { difficulty: 'mudah', mode: 'santai' } });
+    engine.handleAction(state, 'p1', { type: 'reveal', payload: { row: 0, col: 0 } });
+
+    // Locate first bomb on generated grid and click it on p2's turn
+    let bombPos: [number, number] | null = null;
+    for (let r = 0; r < state.rows && !bombPos; r++) {
+      for (let c = 0; c < state.cols && !bombPos; c++) {
+        if (state.grid![r]![c]!.hasBomb) bombPos = [r, c];
+      }
+    }
+    expect(bombPos).not.toBeNull();
+    const [br, bc] = bombPos!;
+    engine.handleAction(state, 'p2', { type: 'reveal', payload: { row: br, col: bc } });
+
+    const view = toView(state);
+    const explodedCells = view.cells.flat().filter((c) => c.exploded === true);
+    const otherBombs = view.cells.flat().filter((c) => c.exploded === false && c.adjacent === -1);
+    expect(explodedCells).toHaveLength(1);
+    expect(otherBombs.length).toBeGreaterThan(0);
   });
 });

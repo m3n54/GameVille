@@ -89,4 +89,15 @@ describe('LD-1 random layout generator', () => {
       }
     }
   });
+
+  it('keeps state.diceValue visible and emits fromPosition on non-winning roll (P1-6, P1-7)', () => {
+    const state = makeState();
+    const engine = new SnakesLaddersEngine();
+    state.players[0]!.position = 5;
+    const { newState, events } = engine.handleAction(state, 'p1', { type: 'roll' });
+    expect(newState.diceValue).toBeGreaterThanOrEqual(1);
+    expect(newState.diceValue).toBeLessThanOrEqual(6);
+    const diceEvt = events.find((e) => e.type === 'diceResult');
+    expect(diceEvt?.data.fromPosition).toBe(5);
+  });
 });

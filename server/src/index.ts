@@ -2,7 +2,7 @@ import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
-import type { ClientToServerEvents, ServerToClientEvents } from './types';
+import type { ClientToServerEvents, ServerToClientEvents, SocketData } from './types';
 import { registerSocketHandlers } from './socketHandlers';
 import { startRoomSweeper, startExitSweeper, startTimeoutSweeper, stopAllSweepers } from './gameService';
 
@@ -16,10 +16,18 @@ const corsOrigins = (process.env.CORS_ORIGIN || 'http://localhost:3000')
   .filter(Boolean);
 
 function isOriginAllowed(origin: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== origin) return false;
   return corsOrigins.some((allowed) => {
     if (allowed.startsWith('https://*.')) {
-      const suffix = allowed.slice('https://*'.length); // ".vercel.app"
-      return origin.endsWith(suffix);
+      if (parsed.protocol !== 'https:' || parsed.port !== '') return false;
+      const baseDomain = allowed.slice('https://*.'.length);
+      return parsed.hostname.endsWith(`.${baseDomain}`) && parsed.hostname.length > baseDomain.length + 1;
     }
     return allowed === origin;
   });
@@ -28,21 +36,28 @@ function isOriginAllowed(origin: string): boolean {
 const corsOriginFn = (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
   // Allow non-browser tools (no Origin header) plus anything on the list.
   if (!origin || isOriginAllowed(origin)) return callback(null, true);
-  callback(new Error('Not allowed by CORS'));
+  callback(null, false);
 };
 
 const app = express();
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 app.use(cors({ origin: corsOriginFn }));
 
 const httpServer = createServer(app);
-const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
+const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(httpServer, {
   cors: { origin: corsOriginFn, methods: ['GET', 'POST'] },
   transports: ['websocket', 'polling'],
   maxHttpBufferSize: 64 * 1024, // M5: payloads beyond chat-sized input are abuse
 });
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', rooms: io.engine.clientsCount });
+  res.json({ status: 'ok' });
 });
 
 startRoomSweeper();
@@ -65,12 +80,21 @@ httpServer.listen(PORT, () => {
   console.log(`[GameVille Server] Running on port ${PORT}`);
 });
 
-// M-1: graceful shutdown — clear sweeper intervals so Node can drop the loop
-// without lingering timers. Idempotent and safe to fire from both signals.
+// M-1 + P1-14: idempotent graceful shutdown — stop sweepers and close io/HTTP
+// connections with a bounded fallback timeout so active WebSockets never hang exit.
+let shuttingDown = false;
 const handleShutdown = (signal: NodeJS.Signals): void => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`[GameVille Server] ${signal} received, shutting down`);
   stopAllSweepers();
-  httpServer.close(() => process.exit(0));
+  const forceTimer = setTimeout(() => process.exit(1), 5_000);
+  forceTimer.unref();
+  io.close(() => {
+    httpServer.closeAllConnections?.();
+    clearTimeout(forceTimer);
+    process.exit(0);
+  });
 };
 process.on('SIGTERM', handleShutdown);
 process.on('SIGINT', handleShutdown);

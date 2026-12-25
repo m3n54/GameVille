@@ -1,5 +1,7 @@
 'use client';
 
+import { memo } from 'react';
+
 interface GridProps {
   grid: string[][];
   isOwn: boolean;
@@ -9,13 +11,19 @@ interface GridProps {
   disabled?: boolean;
 }
 
-export default function Grid({ grid, isOwn, showShips, onCellClick, lastShot, disabled }: GridProps) {
-  const cellColor = (val: string, r: number, c: number) => {
-    if (val === 'S' && showShips) return 'bg-accent';
-    if (val === 'H') return 'bg-red-400';
-    if (val === 'M') return 'bg-gray-200';
-    if (lastShot?.row === r && lastShot?.col === c) return 'ring-2 ring-primary';
-    return 'bg-white hover:bg-pink-50';
+const COLUMN_LABELS = 'ABCDEFGHIJ'.split('');
+
+function Grid({ grid, isOwn, showShips, onCellClick, lastShot, disabled }: GridProps) {
+  const cellClasses = (val: string, r: number, c: number) => {
+    const base = val === 'S' && showShips
+      ? 'bg-accent'
+      : val === 'H'
+        ? 'bg-red-400'
+        : val === 'M'
+          ? 'bg-gray-200'
+          : 'bg-white hover:bg-pink-50';
+    const ring = lastShot?.row === r && lastShot?.col === c ? ' ring-2 ring-inset ring-primary' : '';
+    return `${base}${ring}`;
   };
 
   const cellIcon = (val: string) => {
@@ -25,14 +33,12 @@ export default function Grid({ grid, isOwn, showShips, onCellClick, lastShot, di
     return '';
   };
 
-  const columnLabels = 'ABCDEFGHIJ'.split('');
-
   return (
     <div className="inline-block border-2 border-gray-200 rounded-cute overflow-hidden">
       {/* Column headers */}
       <div className="flex">
         <div className="w-8 h-8 flex items-center justify-center text-xs font-bold text-cute-muted" />
-        {columnLabels.map((l, i) => (
+        {COLUMN_LABELS.map((l, i) => (
           <div
             key={i}
             className="w-8 h-8 flex items-center justify-center text-xs font-bold text-cute-muted"
@@ -52,7 +58,7 @@ export default function Grid({ grid, isOwn, showShips, onCellClick, lastShot, di
               onClick={() => onCellClick?.(r, c)}
               disabled={disabled || (!isOwn && (cell === 'H' || cell === 'M'))}
               className={`w-8 h-8 border border-gray-100 flex items-center justify-center text-xs transition-all
-                ${cellColor(cell, r, c)}
+                ${cellClasses(cell, r, c)}
                 ${disabled || !onCellClick ? '' : 'cursor-pointer hover:scale-110'}
                 ${!disabled && onCellClick ? 'hover:shadow-soft' : ''}
               `}
@@ -65,3 +71,5 @@ export default function Grid({ grid, isOwn, showShips, onCellClick, lastShot, di
     </div>
   );
 }
+
+export default memo(Grid);

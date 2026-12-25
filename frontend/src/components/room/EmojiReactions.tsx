@@ -10,6 +10,8 @@ interface EmojiReactionsProps {
 }
 
 const QUICK_EMOJIS = ['😄', '🎉', '🔥', '😂', '😱', '🙌', '💪', '🥳'];
+const MAX_FLOATING = 15;
+const SEND_COOLDOWN_MS = 200;
 
 interface FloatingEmoji {
   id: string;
@@ -19,29 +21,33 @@ interface FloatingEmoji {
 
 export default function EmojiReactions({ socket }: EmojiReactionsProps) {
   const [floating, setFloating] = useState<FloatingEmoji[]>([]);
-  // FE-H2: track every pending removal timer so unmount clears them. Without
-  // this, a route change during the 3s window fires setState on the unmounted
-  // component (React 18 warning) and the next mount sees stale state.
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const lastSentRef = useRef(0);
+
+  const pushFloating = useCallback((emoji: string) => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setFloating((prev) => {
+      const next = [...prev, { id, emoji, timestamp: Date.now() }];
+      return next.length > MAX_FLOATING ? next.slice(next.length - MAX_FLOATING) : next;
+    });
+    const t = setTimeout(() => {
+      setFloating((prev) => prev.filter((e) => e.id !== id));
+      timersRef.current.delete(t);
+    }, 2000);
+    timersRef.current.add(t);
+  }, []);
 
   useEffect(() => {
     if (!socket) return;
     const handler = (data: { nickname: string; emoji: string }) => {
-      const id = `${Date.now()}-${Math.random()}`;
-      setFloating((prev) => [...prev, { id, emoji: data.emoji, timestamp: Date.now() }]);
-      const t = setTimeout(() => {
-        setFloating((prev) => prev.filter((e) => e.id !== id));
-        timersRef.current.delete(t);
-      }, 3000);
-      timersRef.current.add(t);
+      pushFloating(data.emoji);
     };
     socket.on('reaction:received', handler);
     return () => {
       socket.off('reaction:received', handler);
     };
-  }, [socket]);
+  }, [socket, pushFloating]);
 
-  // FE-H2: clear every pending timer on unmount.
   useEffect(() => {
     const timers = timersRef.current;
     return () => {
@@ -52,20 +58,12 @@ export default function EmojiReactions({ socket }: EmojiReactionsProps) {
 
   const sendReaction = useCallback((emoji: string) => {
     if (!socket) return;
+    const now = Date.now();
+    if (now - lastSentRef.current < SEND_COOLDOWN_MS) return;
+    lastSentRef.current = now;
     socket.emit('reaction:send', { emoji });
-    // Optimistic add for the sender — the server uses socket.to() which
-    // excludes the sender from the broadcast, so without this the sender
-    // would see nothing. Use a uniquely-random id (same scheme as the
-    // server-received branch) to avoid the "me-" id collision when two
-    // reactions fire in the same millisecond.
-    const id = `${Date.now()}-${Math.random()}`;
-    setFloating((prev) => [...prev, { id, emoji, timestamp: Date.now() }]);
-    const t = setTimeout(() => {
-      setFloating((prev) => prev.filter((e) => e.id !== id));
-      timersRef.current.delete(t);
-    }, 3000);
-    timersRef.current.add(t);
-  }, [socket]);
+    pushFloating(emoji);
+  }, [socket, pushFloating]);
 
   return (
     <div className="relative">

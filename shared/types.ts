@@ -35,6 +35,8 @@ export interface RoomAck {
   ok: boolean;
   room?: Room;
   error?: string;
+  // Server-issued secret token proving seat ownership on room:sync reconnects.
+  seatToken?: string;
 }
 
 // Ack payload for room:sync — gameState is the projected game snapshot and
@@ -86,12 +88,13 @@ export interface ServerToClientEvents {
 export interface ClientToServerEvents {
   'room:create': (data: { name: string; nickname: string; color: string; emoji: string }, callback: (ack: RoomAck) => void) => void;
   'room:join': (data: { pin: string; nickname: string; color: string; emoji: string }, callback: (ack: RoomAck) => void) => void;
-  'room:leave': () => void;
+  'room:leave': (callback?: (ack: { ok: boolean }) => void) => void;
+  'room:returnToLobby': () => void;
   // R1 (audit H-3): nickname is optional and comes from the client's saved
   // identity (sessionStorage) — after a page reload the socket AND its
   // socket.data are brand new, so the server needs the name to match the
   // returning member (and restore a grace-window seat mid-game).
-  'room:sync': (data: { pin: string; nickname?: string }, callback: (response: SyncAck) => void) => void;
+  'room:sync': (data: { pin: string; nickname?: string; seatToken?: string }, callback: (response: SyncAck) => void) => void;
   'player:ready': (data: { ready: boolean }) => void;
   'game:select': (data: { gameType: GameType }) => void;
   'game:start': () => void;

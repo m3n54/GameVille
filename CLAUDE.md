@@ -36,10 +36,11 @@ powershell -File "C:\Menza\start-gameville.ps1"
 Two workspaces: `frontend/` (Next.js 14 App Router, React 18) + `server/` (Express + Socket.io 4). Shared types in `shared/types.ts` (`GameType`, `ClientToServerEvents`, `ServerToClientEvents`).
 
 **Server (`server/src/`)** is authoritative. Clients send intent (`game:action { type: 'roll' }`); server computes state and broadcasts. NEVER move game logic to the client.
-- `index.ts` — Express + Socket.io on :3001, CORS, sweeper wiring, SIGTERM/SIGINT handler.
-- `gameService.ts` — single entry point. `GAMES` Map (roomId → instance), `engines` registry, `broadcastPerPlayerState`, `processPlayerExit` (H1+H2 fix), `processTimeouts` (TT-1), `start*`/`stopAllSweepers` (M-1).
-- `socketHandlers.ts` — every socket event. `safeHandler` wrapper catches + emits `room:error`.
-- `rooms.ts` — membership: `createRoom`, `joinRoom`, `findByPin` (waiting only), `findByPlayer` (mid-game recovery), `validateIdentity` vs `validatePlayer`.
+- `index.ts` — Express + Socket.io on :3001, strict URL CORS, security headers, sweeper wiring, `io.close()` SIGTERM/SIGINT handler.
+- `broadcaster.ts` — single canonical `broadcastPerPlayerState`, `broadcastGameOver`, and `dispatchEngineEvents` transport layer.
+- `gameService.ts` — domain lifecycle: `GAMES` Map (roomId → instance), `engines` registry, `processPlayerExit` (H1+H2+R1), `processTimeouts` (TT-1), `evictDisconnectedPlayers`, `start*`/`stopAllSweepers` (M-1).
+- `socketHandlers.ts` — every socket event. `safeHandler` wrapper catches + emits `room:error`, typed `SocketData`.
+- `rooms.ts` — membership, $O(1)$ `PIN_TO_ROOM`/`SOCKET_TO_ROOM` indexes, server-only `SEAT_TOKENS` (`issueSeatToken`/`verifySeatToken`), `validateIdentity` vs `validatePlayer`.
 - `games/base.ts` — `GameInstance` contract + `BaseGame` abstract.
 - `games/{hangman,minesweeper,sea-battle,snakes-ladders}.ts` — concrete engines.
 
@@ -48,7 +49,7 @@ Two workspaces: `frontend/` (Next.js 14 App Router, React 18) + `server/` (Expre
 - `hooks/useRoom.ts` — `joinRoom/leaveRoom/toggleReady/selectGame/startGame/syncRoom`. Reads from `lib/roomStore.ts` (NOT `useState`).
 - `lib/socket.ts` — module-level `let socket` singleton. `useSocket()` MUST NOT disconnect.
 - `lib/roomStore.ts` — module-scoped singleton via `useSyncExternalStore`.
-- `components/lobby/` — CreateRoom, JoinRoom. `components/room/` — Lobby, ChatBox, EmojiReactions, ConnectionStatus, GameErrorBanner.
+- `components/lobby/` — CreateRoom, JoinRoom. `components/room/` — ChatBox, EmojiReactions, ConnectionStatus, GameErrorBanner, PlayerCard, PlayerList.
 - `components/games/{hangman,minesweeper,sea-battle,snakes-ladders}/` — `<Name>Container.tsx` subscribes to `game:state` + `game:action`.
 
 **Adding a new game**: folder under `components/games/<name>/`, `<Name>Container.tsx` (subscribes socket events), `server/src/games/<name>.ts` extending `BaseGame`, register in `gameService.ts`.
@@ -63,8 +64,8 @@ Two workspaces: `frontend/` (Next.js 14 App Router, React 18) + `server/` (Expre
 | `room:leave` + `socket disconnect` both route `processPlayerExit` | Engine prunes leaver so turn never rotates to ghost. |
 | `findByPlayer` (socket-id), NOT `findByPin` mid-game | `findByPin` matches `'waiting'` only — breaks refresh. |
 | Server `resetRoomForNewGame` MUST delete GAMES entry | Old `state.winner` makes `findGameForSocket` return early. |
-| No `sessionStorage` room persistence | Tried, removed: frozen phantom rooms. |
-| SL `tileToWorld` only via `boardUtils.ts` | Boustrophedon (odd rows reversed). No inline `(col-4.5)*...` math. |
+| Per-tab `sessionStorage` stores `gameville_identity` + secret `seatToken` | Required for authenticated `room:sync` reconnects without trusting public nicknames; never persist whole `Room` snapshots. |
+| SL board, pawns, and SVGs all use `tileToVisualPos` / `tileCenter` (`boardUtils.ts`) | Boustrophedon (odd rows reversed). Never mix linear and visual grid coordinates. |
 | SL `\|Δposition\| > 6` → glide, `≤ 6` → hop | Threshold = max dice. |
 | SL ladder check uses `player.position` (post-snake) | Snake first, then ladder. |
 | SL tile indices 0-99, win `>=99`, bounce `99-(newPos-99)` | NOT 1-100. |
@@ -87,9 +88,8 @@ Two workspaces: `frontend/` (Next.js 14 App Router, React 18) + `server/` (Expre
 - TypeScript strict + `noUncheckedIndexedAccess`. Array access = `T | undefined`.
 - Tailwind only. No CSS modules, styled-components, inline styles.
 - Color palette: `primary #FF9BB5`, `secondary #A8D8EA`, `accent #FFD3B6`, `success #B5EAD7`, `warning #FFDAC1`, `cute { bg #FFF5F7, surface #FFFFFF, text #4A4A4A, muted #9CA3AF }`.
-- Font: `Nunito` via `next/font/google`. Framer Motion for animations.
-- `@react-three/fiber v8` + drei (React 18 — don't upgrade to v9 without React).
-- Max 4 players per room. Nickname-only identity, no auth.
+- Font: `Nunito` via `next/font/google`. Framer Motion for animations. 2D SVG/CSS Grid rendering (Three.js/R3F removed).
+- Max 4 players per room. Nickname identity + server-issued `seatToken` for reconnect verification.
 
 ## Deployment
 

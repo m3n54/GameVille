@@ -97,8 +97,8 @@ export class HangmanEngine extends BaseGame {
         return { newState: state, events: [{ type: 'error', data: { message: 'Bukan giliranmu!' } }] };
       }
 
-      const raw = (action.payload as { letter?: string })?.letter;
-      if (!raw) {
+      const raw = (action.payload as { letter?: unknown })?.letter;
+      if (typeof raw !== 'string' || raw.length === 0) {
         return { newState: state, events: [{ type: 'error', data: { message: 'Tebak 1 huruf!' } }] };
       }
       const letter = raw.toUpperCase();

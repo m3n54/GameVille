@@ -1,0 +1,12 @@
+.git
+node_modules
+**/node_modules
+frontend
+docs
+.claude
+.freebuff
+.superpowers
+.zcode
+server/dist
+server/src/__tests__
+recent_diff.txt

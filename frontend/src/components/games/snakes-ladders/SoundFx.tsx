@@ -22,16 +22,24 @@ export default function SoundFx({ onPlay }: Props) {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    setMuted(localStorage.getItem(STORAGE_KEY) === '1');
+    try {
+      setMuted(localStorage.getItem(STORAGE_KEY) === '1');
+    } catch {
+      // Blocked storage in hardened/private browsers — default unmuted.
+    }
     Object.entries(SOUNDS).forEach(([k, src]) => {
       refs.current[k] = new Audio(src);
       refs.current[k]!.preload = 'auto';
     });
-    // Snapshot the map at effect start so the cleanup uses the same ref values,
-    // not whatever has been added/removed by re-renders.
     const snapshot = refs.current;
     return () => {
-      Object.values(snapshot).forEach((a) => a?.pause());
+      Object.values(snapshot).forEach((a) => {
+        if (!a) return;
+        a.pause();
+        a.removeAttribute('src');
+        a.load();
+      });
+      refs.current = {};
     };
   }, []);
 
@@ -57,7 +65,9 @@ export default function SoundFx({ onPlay }: Props) {
       onClick={() => {
         const next = !muted;
         setMuted(next);
-        localStorage.setItem(STORAGE_KEY, next ? '1' : '0');
+        try {
+          localStorage.setItem(STORAGE_KEY, next ? '1' : '0');
+        } catch {}
       }}
       className="fixed bottom-3 right-3 w-10 h-10 rounded-full bg-white shadow-soft flex items-center justify-center z-50"
       whileTap={{ scale: 0.9 }}

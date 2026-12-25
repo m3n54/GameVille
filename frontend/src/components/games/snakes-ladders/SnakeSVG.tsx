@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { tileCenter } from './boardUtils';
 
 interface SnakeSVGProps {
@@ -13,7 +13,7 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-export default function SnakeSVG({ headTile, tailTile }: SnakeSVGProps) {
+function SnakeSVG({ headTile, tailTile }: SnakeSVGProps) {
   const { path, head } = useMemo(() => {
     const h = tileCenter(headTile);
     const t = tileCenter(tailTile);
@@ -61,3 +61,5 @@ export default function SnakeSVG({ headTile, tailTile }: SnakeSVGProps) {
     </g>
   );
 }
+
+export default memo(SnakeSVG);

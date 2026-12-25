@@ -77,6 +77,7 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
         type: string;
         nextPlayerId?: string;
         firstTurn?: string;
+        firstTurnId?: string;
         letter?: string;
         message?: string;
       };
@@ -89,7 +90,7 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
           setMessage('Giliran pemain lain...');
         }
       } else if (action.type === 'gameStart') {
-        setCurrentPlayerId(action.firstTurn ?? null);
+        setCurrentPlayerId(action.firstTurnId ?? action.firstTurn ?? null);
       } else if (action.type === 'correctGuess' && action.letter) {
         setFlashLetter({ letter: action.letter, ok: true });
         const id = window.setTimeout(() => {
@@ -124,14 +125,25 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
     [socket, gameState],
   );
 
-  // Keyboard support — gated on the same turn/game-over checks as the buttons
-  // (F9: typing used to bypass the disabled state entirely).
+  const turnFromState =
+    gameState != null &&
+    Array.isArray(gameState.playerOrder) &&
+    gameState.playerOrder[gameState.currentTurn] === myId;
+  const isMyTurn =
+    (currentPlayerId != null && currentPlayerId === myId) || turnFromState;
+
+  // Keyboard support — gated on the same turn/game-over checks as the buttons,
+  // and ignores modifier shortcuts or typing inside ChatBox/inputs (P1-9).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
       if (!gameState || (gameState.phase ?? 'config') === 'config') return;
       if (gameState.winner != null) return;
-      // Strict turn check inline — matches the render-level isMyTurn below
-      if (currentPlayerId == null || currentPlayerId !== myId) return;
+      if (!isMyTurn) return;
       const key = e.key.toUpperCase();
       if (ALPHABET.includes(key)) {
         guessLetter(key);
@@ -139,7 +151,7 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [gameState, guessLetter, currentPlayerId, myId]);
+  }, [gameState, guessLetter, isMyTurn]);
 
   // Config phase — host belum pilih bahasa
   if (
@@ -185,20 +197,6 @@ export default function HangmanContainer({ socket, state: initial, myId: myIdPro
     );
   }
 
-  // Strict turn check (FE-F3): unknown ≠ my turn. The old optimistic default
-  // let everyone act (and type) before the first turn event arrived.
-  //
-  // Hangman-specific fallback: the server's `gameStart` event doesn't carry
-  // `firstTurnId` (see server/src/games/hangman.ts:81 — gameStart data is `{}`),
-  // so the first `turn` event may not arrive until after player 0 has already
-  // acted. As a backstop we read `currentTurn` (an index into playerOrder) from
-  // gameState, which the server keeps in sync and broadcasts on every state
-  // change. If either signal says it's our turn, the buttons are enabled.
-  const turnFromState =
-    Array.isArray(gameState.playerOrder) &&
-    gameState.playerOrder[gameState.currentTurn] === myId;
-  const isMyTurn =
-    (currentPlayerId != null && currentPlayerId === myId) || turnFromState;
   const isOver = gameState.winner != null;
   const guessedLetters = gameState.guessedLetters || [];
   const correctLetters = gameState.correctLetters || [];

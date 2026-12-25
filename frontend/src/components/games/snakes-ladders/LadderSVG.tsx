@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { tileCenter } from './boardUtils';
 
 interface LadderSVGProps {
@@ -9,7 +9,7 @@ interface LadderSVGProps {
 const RAIL_COLOR = '#C490E4'; // purple rope
 const RUNG_COLORS = ['#FF9BB5', '#FFD3B6', '#B5EAD7', '#A8D8EA', '#FFE66D'];
 
-export default function LadderSVG({ bottomTile, topTile }: LadderSVGProps) {
+function LadderSVG({ bottomTile, topTile }: LadderSVGProps) {
   const { railL, railR, rungs, angle } = useMemo(() => {
     const b = tileCenter(bottomTile);
     const t = tileCenter(topTile);
@@ -57,3 +57,5 @@ export default function LadderSVG({ bottomTile, topTile }: LadderSVGProps) {
     </g>
   );
 }
+
+export default memo(LadderSVG);

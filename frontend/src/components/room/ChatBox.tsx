@@ -7,9 +7,6 @@ import type { ServerToClientEvents, ClientToServerEvents } from '@/types';
 interface ChatBoxProps {
   socket: Socket<ServerToClientEvents, ClientToServerEvents> | null;
   myNickname: string;
-  // FE-1: stable self id from useRoom. Survives socket reconnects (which give
-  // socket.io a new id). Comparing against socket.id made self-aligned chat
-  // bubbles flip to the other side on every reconnect.
   myId: string | null;
 }
 
@@ -21,35 +18,26 @@ interface ChatMessage {
   timestamp: number;
 }
 
+const MAX_MESSAGES = 100;
+
 export default function ChatBox({ socket, myNickname, myId }: ChatBoxProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
-  // FE-H2: track every pending removal timer so unmount can clear them.
-  // Without this, a route change during the 3s window would fire setState on
-  // the unmounted component (React 18 warning) or, after remount, the
-  // leftover timer would remove a still-visible message.
-  const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
   useEffect(() => {
     if (!socket) return;
     const handler = (data: { playerId: string; nickname: string; text: string }) => {
-      setMessages((prev) => [...prev, { ...data, id: `${Date.now()}-${Math.random()}`, timestamp: Date.now() }]);
+      setMessages((prev) => {
+        const next = [...prev, { ...data, id: `${Date.now()}-${Math.random()}`, timestamp: Date.now() }];
+        return next.length > MAX_MESSAGES ? next.slice(next.length - MAX_MESSAGES) : next;
+      });
     };
     socket.on('chat:received', handler);
     return () => {
       socket.off('chat:received', handler);
     };
   }, [socket]);
-
-  // FE-H2: clear all pending timers on unmount.
-  useEffect(() => {
-    const timers = timersRef.current;
-    return () => {
-      timers.forEach(clearTimeout);
-      timers.clear();
-    };
-  }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -58,15 +46,16 @@ export default function ChatBox({ socket, myNickname, myId }: ChatBoxProps) {
   const send = () => {
     if (!input.trim() || !socket) return;
     socket.emit('chat:message', { text: input.trim() });
-    // FE-1: tag optimistic self-messages with the stable myId (not socket.id)
-    // so the bubble's alignment survives a reconnect.
-    setMessages((prev) => [...prev, {
-      id: `me-${Date.now()}-${Math.random()}`,
-      playerId: myId ?? socket.id ?? '',
-      nickname: myNickname,
-      text: input.trim(),
-      timestamp: Date.now(),
-    }]);
+    setMessages((prev) => {
+      const next = [...prev, {
+        id: `me-${Date.now()}-${Math.random()}`,
+        playerId: myId ?? socket.id ?? '',
+        nickname: myNickname,
+        text: input.trim(),
+        timestamp: Date.now(),
+      }];
+      return next.length > MAX_MESSAGES ? next.slice(next.length - MAX_MESSAGES) : next;
+    });
     setInput('');
   };
 

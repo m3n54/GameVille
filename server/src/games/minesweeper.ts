@@ -63,7 +63,10 @@ export class MinesweeperEngine extends BaseGame {
         customBombCount?: number;
       };
       const difficulty = (
-        payload.difficulty && payload.difficulty in DIFFICULTY_CONFIG ? payload.difficulty : 'sedang'
+        typeof payload.difficulty === 'string' &&
+        Object.prototype.hasOwnProperty.call(DIFFICULTY_CONFIG, payload.difficulty)
+          ? payload.difficulty
+          : 'sedang'
       ) as MinesweeperDifficulty;
       const mode = payload.mode === 'tantangan' ? 'tantangan' : 'santai';
       const [rows, cols, defaultBombCount] = DIFFICULTY_CONFIG[difficulty];
@@ -78,7 +81,7 @@ export class MinesweeperEngine extends BaseGame {
       } else if (bombMode === 'random') {
         const range = payload.bombRange ?? { min: 9, max: baseMaxBombs };
         if (
-          typeof range.min !== 'number' || typeof range.max !== 'number' ||
+          !Number.isInteger(range.min) || !Number.isInteger(range.max) ||
           range.min < 9 || range.max > baseMaxBombs || range.min > range.max
         ) {
           return { newState: state, events: [{ type: 'error', data: { message: 'Range bom tidak valid (min >= 9, max <= ' + baseMaxBombs + ')' } }] };
@@ -86,7 +89,7 @@ export class MinesweeperEngine extends BaseGame {
         bombCount = Math.floor(Math.random() * (range.max - range.min + 1)) + range.min;
       } else if (bombMode === 'custom') {
         const n = payload.customBombCount;
-        if (typeof n !== 'number' || n < 9 || n > baseMaxBombs) {
+        if (typeof n !== 'number' || !Number.isInteger(n) || n < 9 || n > baseMaxBombs) {
           return { newState: state, events: [{ type: 'error', data: { message: 'Jumlah bom harus 9-' + baseMaxBombs } }] };
         }
         bombCount = n;
@@ -129,6 +132,7 @@ export class MinesweeperEngine extends BaseGame {
       // M8: malformed or out-of-bounds input used to return silently — the
       // acting client got no feedback and appeared frozen. Emit an error instead.
       if (typeof row !== 'number' || typeof col !== 'number'
+        || !Number.isInteger(row) || !Number.isInteger(col)
         || row < 0 || row >= state.rows || col < 0 || col >= state.cols) {
         return { newState: state, events: [{ type: 'error', data: { message: 'Koordinat tidak valid!' } }] };
       }
@@ -158,7 +162,8 @@ export class MinesweeperEngine extends BaseGame {
       const changedCells: { row: number; col: number; state: Cell['state']; adjacent: number; exploded?: boolean }[] = [];
 
       if (cell.hasBomb) {
-        // Boom — reveal every bomb, team loses
+        // Boom — mark ONLY the clicked bomb revealed (💥); other bombs stay
+        // unrevealed in grid so toView() emits them with adjacent:-1 / exploded:false (💣).
         cell.state = 'revealed';
         changedCells.push({ row, col, state: 'revealed', adjacent: cell.adjacent, exploded: true });
         for (let r = 0; r < state.rows; r++) {
@@ -166,8 +171,7 @@ export class MinesweeperEngine extends BaseGame {
             const cb = grid[r]?.[c];
             if (!cb) continue;
             if ((r !== row || c !== col) && cb.hasBomb && cb.state !== 'revealed') {
-              cb.state = 'revealed';
-              changedCells.push({ row: r, col: c, state: 'revealed', adjacent: cb.adjacent });
+              changedCells.push({ row: r, col: c, state: 'revealed', adjacent: -1, exploded: false });
             }
           }
         }
@@ -215,6 +219,7 @@ export class MinesweeperEngine extends BaseGame {
       const col = payload.col;
       // M8: same malformed-input feedback as reveal
       if (typeof row !== 'number' || typeof col !== 'number'
+        || !Number.isInteger(row) || !Number.isInteger(col)
         || row < 0 || row >= state.rows || col < 0 || col >= state.cols) {
         return { newState: state, events: [{ type: 'error', data: { message: 'Koordinat tidak valid!' } }] };
       }
@@ -434,9 +439,15 @@ function revealCascade(
 
 export function toView(state: MinesweeperExtendedState): MinesweeperView {
   const gameOver = state.winner != null;
-  // C6: grid is null between config and the first reveal — emit a fully-hidden
-  // placeholder so the client renders an empty board (no crash on .map).
+  // C6: grid is null between config and the first reveal — when playing, emit
+  // a full rows×cols hidden-cell matrix so the client renders clickable cells
+  // to trigger the first safe reveal; during config, keep cells empty.
   if (state.grid === null) {
+    const cells = state.phase === 'playing'
+      ? Array.from({ length: state.rows }, () =>
+          Array.from({ length: state.cols }, () => ({ state: 'hidden' as const, adjacent: 0 })),
+        )
+      : [];
     return {
       difficulty: state.difficulty,
       mode: state.mode,
@@ -444,7 +455,7 @@ export function toView(state: MinesweeperExtendedState): MinesweeperView {
       rows: state.rows,
       cols: state.cols,
       bombCount: state.bombCount,
-      cells: [],
+      cells,
       flagsUsed: 0,
       currentTurn: state.currentTurn,
       // T1 (audit H4): see MinesweeperView.playerOrder — snapshot-only turn

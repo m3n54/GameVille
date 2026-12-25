@@ -28,12 +28,12 @@ type ServerGameAction =
       type: 'diceResult';
       playerId: string;
       value: number;
+      fromPosition?: number;
       newPosition: number;
       snakeHit: [number, number] | null;
       ladderHit: [number, number] | null;
     }
   | { type: 'turn'; nextPlayerId?: string; message?: string }
-  // Older code paths / future-proof: server may send `turnChange` directly.
   | { type: 'turnChange'; nextPlayerId?: string; message?: string };
 
 const dispatchSfx = (kind: 'roll' | 'hop' | 'snake' | 'ladder' | 'win') => {
@@ -63,14 +63,14 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
   // socket.id is `string | undefined` in socket.io-client 4.8 — normalize to
   // null so identity keeps a single `string | null` shape across containers.
   const myId = myIdProp ?? socket.id ?? null;
-  // LD-1: visual lock — the dice is denied while ANY pawn (own or rival) is
-  // mid-flight. The engine still accepts out-of-order rolls; this is UX queuing
-  // so pawns don't stack in the viewport. Same clamp (SLIDE_MAX_MS) that
-  // governs glow and the pawn RAF. Cleaned up on unmount.
+  const myIdRef = useRef<string | null>(myId);
+  useEffect(() => {
+    myIdRef.current = myId;
+  }, [myId]);
   const animTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [animating, setAnimating] = useState(false);
 
-  // Keep playersRef in sync with latest state — read by handleAction on dice events.
+  // Keep playersRef in sync with latest state — fallback if fromPosition is absent.
   useEffect(() => {
     playersRef.current = gameState?.players ?? [];
   }, [gameState?.players]);
@@ -85,9 +85,10 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
 
     const handleAction = (data: unknown) => {
       const action = data as ServerGameAction;
+      const selfId = myIdRef.current;
       if (action.type === 'turn' || action.type === 'turnChange') {
         const nextId = action.nextPlayerId;
-        if (nextId === myId) {
+        if (nextId === selfId) {
           setMessage('Giliranmu! Lempar dadu! 🎲');
         } else {
           setMessage('Menunggu giliran pemain lain...');
@@ -95,10 +96,7 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
         return;
       }
       if (action.type === 'diceResult') {
-        // Roll SFX fires once per dice (world-like — the roll is a single
-        // discrete event). Per-hop SFX is dispatched by handleTileEnter (the
-        // anim fires `onTileEnter` for every hop boundary).
-        if (action.playerId === myId) {
+        if (action.playerId === selfId) {
           dispatchSfx('roll');
         }
         if (action.snakeHit) {
@@ -110,21 +108,23 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
           setGlow({ tile: bottom, kind: 'ladder' });
           dispatchSfx('ladder');
         }
-        // Compute and store the full traversal segments for the rolling player so
-        // Board2D can animate hop-by-hop through the snake head/tail (or ladder
-        // bottom/top) instead of jumping pre-snake to post-snake in one step.
-        const from = (playersRef.current ?? []).find((p) => p.id === action.playerId)?.position ?? 0;
+        const from =
+          typeof action.fromPosition === 'number'
+            ? action.fromPosition
+            : (playersRef.current ?? []).find((p) => p.id === action.playerId)?.position ?? 0;
         setSegments((prev) => ({
           ...prev,
-          [action.playerId]: buildSegments(from, action.newPosition, action.snakeHit, action.ladderHit),
+          [action.playerId]: buildSegments(
+            from,
+            action.newPosition,
+            action.snakeHit,
+            action.ladderHit,
+            action.value,
+          ),
         }));
-        // LD-1: stall the dice until the pawn lands (L-2). Paired with the
-        // cleanup just below so a fast unmount never leaves a dangling timer.
         if (animTimerRef.current) clearTimeout(animTimerRef.current);
         setAnimating(true);
         animTimerRef.current = setTimeout(() => { setAnimating(false); animTimerRef.current = null; }, SLIDE_MAX_MS);
-        // Glow must outlive the slide animation (SLIDE_MAX_MS = 4000) — the old
-        // 1200ms timer made the highlight vanish mid-slide for every snake/ladder.
         if (glowTimerRef.current) clearTimeout(glowTimerRef.current);
         glowTimerRef.current = setTimeout(() => setGlow(null), SLIDE_MAX_MS);
       }
@@ -138,8 +138,10 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
       socket.off('game:action', handleAction);
       if (glowTimerRef.current) clearTimeout(glowTimerRef.current);
       if (animTimerRef.current) { clearTimeout(animTimerRef.current); animTimerRef.current = null; }
+      setAnimating(false);
+      setGlow(null);
     };
-  }, [socket, myId]);
+  }, [socket]);
 
   // Confetti + win SFX fire on game over. The ref ensures a single fire per
   // actual win — refreshing the tab after winning would otherwise replay the
@@ -245,7 +247,7 @@ export default function SnakesLaddersContainer({ socket, state: initial, myId: m
             <p className="font-bold text-sm" style={{ color: p.color }}>
               {p.id === myId ? 'Kamu' : `Pemain ${i + 1}`}
             </p>
-            <p className="text-xs text-cute-muted">Tile: {p.position}</p>
+            <p className="text-xs text-cute-muted">Tile: {p.position + 1}</p>
           </div>
         ))}
       </div>

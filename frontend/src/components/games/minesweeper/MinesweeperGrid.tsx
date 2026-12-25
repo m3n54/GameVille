@@ -1,5 +1,6 @@
 'use client';
 
+import { memo } from 'react';
 import type { MinesweeperView } from '@/types';
 
 interface MinesweeperGridProps {
@@ -26,7 +27,7 @@ function numberColor(adjacent: number): string {
   return NUMBER_COLORS[adjacent] ?? NUMBER_COLOR_MANY;
 }
 
-export default function MinesweeperGrid({
+function MinesweeperGrid({
   view,
   myTurn,
   onReveal,
@@ -108,3 +109,5 @@ export default function MinesweeperGrid({
     </div>
   );
 }
+
+export default memo(MinesweeperGrid);

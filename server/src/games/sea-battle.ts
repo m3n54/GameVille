@@ -1,23 +1,5 @@
 import { BaseGame, GameEvent } from './base';
-import { GameType, SeaBattlePlayerView } from '../types';
-
-interface Ship {
-  type: string;
-  cells: [number, number][];
-  hits: number;
-}
-
-interface SeaBattleState {
-  player1Id: string;
-  player2Id: string;
-  grid1: string[][];
-  grid2: string[][];
-  ships1: Ship[];
-  ships2: Ship[];
-  phase: 'setup' | 'playing' | 'finished';
-  currentTurn: string;
-  winner: string | null;
-}
+import { GameType, SeaBattlePlayerView, SeaBattleState, Ship } from '../types';
 
 function createEmptyGrid(): string[][] {
   return Array.from({ length: 10 }, () => Array(10).fill(' '));
@@ -101,12 +83,8 @@ function finishPlacement(state: SeaBattleState, events: GameEvent[], playerId: s
   if (state.ships1.length > 0 && state.ships2.length > 0) {
     state.phase = 'playing';
     events.push({ type: 'gameStart', data: { firstTurn: state.currentTurn } });
-  } else if (state.phase === 'setup') {
-    const waiting = state.player1Id === playerId ? state.player2Id : state.player1Id;
-    if (waiting) {
-      events.push({ type: 'turnChange', data: { playerId: waiting } });
-    }
   }
+  void playerId;
 }
 
 export class SeaBattleEngine extends BaseGame {
@@ -134,33 +112,35 @@ export class SeaBattleEngine extends BaseGame {
     const events: GameEvent[] = [];
 
     if (action.type === 'autoPlace') {
+      if (state.phase !== 'setup') {
+        return { newState: state, events: [{ type: 'error', data: { message: 'Permainan sudah dimulai!' } }] };
+      }
+      const isP1 = playerId === state.player1Id;
+      const isP2 = playerId === state.player2Id;
+      if (!isP1 && !isP2) {
+        return { newState: state, events: [{ type: 'error', data: { message: 'Invalid player' } }] };
+      }
+      if ((isP1 && state.ships1.length > 0) || (isP2 && state.ships2.length > 0)) {
+        return { newState: state, events: [{ type: 'error', data: { message: 'Kapal sudah ditempatkan!' } }] };
+      }
       // M1: wrap placement so a crowded-board throw becomes an error event
       // for the client instead of crashing the engine.
       try {
-        if (playerId === state.player1Id && state.ships1.length === 0) {
-          const { grid, ships } = generateAutoPlacement();
+        const { grid, ships } = generateAutoPlacement();
+        if (isP1) {
           state.grid1 = grid;
           state.ships1 = ships;
-          events.push({ type: 'shipsPlaced', data: { playerId } });
-        } else if (playerId === state.player2Id && state.ships2.length === 0) {
-          const { grid, ships } = generateAutoPlacement();
+        } else {
           state.grid2 = grid;
           state.ships2 = ships;
-          events.push({ type: 'shipsPlaced', data: { playerId } });
         }
+        events.push({ type: 'shipsPlaced', data: { playerId } });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Auto-placement failed';
         return { newState: state, events: [{ type: 'error', data: { message } }] };
       }
 
-      if (state.ships1.length > 0 && state.ships2.length > 0) {
-        state.phase = 'playing';
-        events.push({ type: 'gameStart', data: { firstTurn: state.currentTurn } });
-      } else {
-        // SB-1: transition logic shared with placeShips (see finishPlacement).
-        finishPlacement(state, events, playerId);
-      }
-
+      finishPlacement(state, events, playerId);
       return { newState: { ...state }, events };
     }
 
@@ -401,7 +381,10 @@ export function seaBattleView(state: SeaBattleState, forPlayerId?: string): SeaB
   if (forPlayerId == null && !revealAll) {
     throw new Error('seaBattleView: forPlayerId is required (anti-cheat projection)');
   }
-  const asPlayer1 = revealAll || forPlayerId === state.player1Id;
+  if (!revealAll && forPlayerId !== state.player1Id && forPlayerId !== state.player2Id) {
+    throw new Error('seaBattleView: unauthorized forPlayerId');
+  }
+  const asPlayer1 = forPlayerId != null ? forPlayerId === state.player1Id : true;
   const myGrid = asPlayer1 ? state.grid1 : state.grid2;
   const enemyGrid = asPlayer1 ? state.grid2 : state.grid1;
   const myShips = asPlayer1 ? state.ships1 : state.ships2;

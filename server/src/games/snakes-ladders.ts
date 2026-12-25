@@ -122,6 +122,7 @@ export class SnakesLaddersEngine extends BaseGame {
 
       const player = state.players[playerIndex];
       if (!player) return { newState: state, events: [] };
+      const fromPosition = player.position;
       let newPos = player.position + dice;
 
       // Bounce back if exceeds 99 (max tile)
@@ -157,6 +158,7 @@ export class SnakesLaddersEngine extends BaseGame {
         data: {
           playerId,
           value: dice,
+          fromPosition,
           newPosition: player.position,
           snakeHit,
           ladderHit,
@@ -169,11 +171,10 @@ export class SnakesLaddersEngine extends BaseGame {
         state.phase = 'done';
         events.push({ type: 'gameOver', data: { winnerId: playerId } });
       } else {
-        // Ready for next player's roll
+        // Ready for next player's roll (keep state.diceValue visible until next roll)
         state.phase = 'rolling';
         // Next turn
         state.currentTurn = (state.currentTurn + 1) % state.players.length;
-        state.diceValue = null;
         const next = state.players[state.currentTurn];
         if (next) {
           events.push({
