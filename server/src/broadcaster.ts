@@ -1,7 +1,7 @@
 import type { Server, Socket } from 'socket.io';
 import type { GameEvent, GameInstance } from './games/base';
 import { getRoom, setRoomState } from './rooms';
-import type { ClientToServerEvents, ServerToClientEvents, SocketData } from './types';
+import type { ClientToServerEvents, ServerToClientEvents, SocketData, TurnTimerMeta } from './types';
 
 export type IOServer = Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
 export type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
@@ -68,10 +68,12 @@ export function dispatchEngineEvents(
     games: Map<string, GameInstance>;
     actingSocket?: GameSocket;
     onAfterGameOver?: (roomId: string) => void;
+    getTimerMeta?: (instance: GameInstance) => TurnTimerMeta | null;
   },
 ): void {
-  const { projectState, games, actingSocket, onAfterGameOver } = opts;
+  const { projectState, games, actingSocket, onAfterGameOver, getTimerMeta } = opts;
   const isSeaBattle = instance.gameType === 'sea-battle';
+  const timerMeta = getTimerMeta ? getTimerMeta(instance) : null;
 
   for (const event of events) {
     switch (event.type) {
@@ -83,17 +85,21 @@ export function dispatchEngineEvents(
       case 'flagToggled':
       case 'correctGuess':
       case 'wrongGuess':
-      case 'turnChange':
+      case 'turnChange': {
         if (isSeaBattle) {
           broadcastPerPlayerState(io, instance, projectState);
         } else {
           io.to(instance.roomId).emit('game:state', projectState(instance.gameType, instance.state));
         }
-        io.to(instance.roomId).emit(
-          'game:action',
-          event.type === 'turnChange' ? { type: 'turn', ...event.data } : { type: event.type, ...event.data },
-        );
+        const actionType = event.type === 'turnChange' ? 'turn' : event.type;
+        const withTimer = event.type === 'turnChange' || event.type === 'revealResult';
+        io.to(instance.roomId).emit('game:action', {
+          type: actionType,
+          ...event.data,
+          ...(withTimer && timerMeta ? timerMeta : {}),
+        });
         break;
+      }
       case 'gameOver':
         broadcastGameOver(io, instance, event.data.winnerId as string, projectState, games, onAfterGameOver);
         break;
@@ -110,7 +116,11 @@ export function dispatchEngineEvents(
         io.to(instance.roomId).emit('game:action', { type: 'gameStart', ...event.data });
         const firstTurn = (event.data.firstTurn ?? event.data.firstTurnId) as string | undefined;
         if (firstTurn) {
-          io.to(instance.roomId).emit('game:action', { type: 'turn', nextPlayerId: firstTurn });
+          io.to(instance.roomId).emit('game:action', {
+            type: 'turn',
+            nextPlayerId: firstTurn,
+            ...(timerMeta ?? {}),
+          });
         }
         break;
       }

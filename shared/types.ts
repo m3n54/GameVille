@@ -39,6 +39,13 @@ export interface RoomAck {
   seatToken?: string;
 }
 
+// Turn timer metadata attached to SyncAck and turn-advancing game:action events
+// so clients can render an authoritative turn countdown synchronized to server time.
+export interface TurnTimerMeta {
+  turnRemainingMs: number;
+  turnDurationMs: number;
+}
+
 // Ack payload for room:sync — gameState is the projected game snapshot and
 // turnPlayerId tells a refreshing client whose turn it is without replaying events.
 export interface SyncAck {
@@ -47,6 +54,8 @@ export interface SyncAck {
   error?: string;
   gameState?: unknown;
   turnPlayerId?: string;
+  turnRemainingMs?: number | null;
+  turnDurationMs?: number;
 }
 
 // Discriminated union for all engine actions. Replaces `{ type: string }` so the

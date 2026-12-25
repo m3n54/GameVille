@@ -6,6 +6,7 @@ import { SeaBattleEngine, seaBattleView } from './games/sea-battle';
 import { MinesweeperEngine, toView } from './games/minesweeper';
 import { leaveRoom, getRoom, findByPlayer, listRooms, deleteRoom, markPendingExit, expirePendingExits, clearPendingExit, resetRoomForNewGame } from './rooms';
 import { broadcastGameOver, dispatchEngineEvents, type IOServer } from './broadcaster';
+import type { TurnTimerMeta } from './types';
 
 // === Domain layer (L2) ======================================================
 // All game-instance lifecycle logic lives here; index.ts stays transport-only.
@@ -178,7 +179,11 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
     io.to(roomId).emit('game:state', stateForClient(game.gameType, game.state));
     const nextId = computeNextTurnId(game);
     if (nextId) {
-      io.to(roomId).emit('game:action', { type: 'turn', nextPlayerId: nextId });
+      io.to(roomId).emit('game:action', {
+        type: 'turn',
+        nextPlayerId: nextId,
+        ...(getTurnTimerMeta(game) ?? {}),
+      });
     }
   }
 }
@@ -259,6 +264,25 @@ export function renameEnginePlayerId(gameType: string, state: unknown, oldId: st
 // is testable with a synthetic clock like sweepRooms/expirePendingExits.
 export const TURN_TIMEOUT_MS = 90_000;
 
+export function isTurnTimeoutActive(instance: GameInstance): boolean {
+  if ((instance.state as { winner?: unknown })?.winner != null) return false;
+  if (instance.gameType === 'snakes-ladders') return true;
+  if (instance.gameType === 'minesweeper' || instance.gameType === 'sea-battle') {
+    const phase = (instance.state as { phase?: string })?.phase;
+    return phase === 'playing';
+  }
+  return false;
+}
+
+export function getTurnTimerMeta(instance: GameInstance, now = Date.now()): TurnTimerMeta | null {
+  if (!isTurnTimeoutActive(instance)) return null;
+  const elapsed = Math.max(0, now - (instance.lastActionAt ?? now));
+  return {
+    turnDurationMs: TURN_TIMEOUT_MS,
+    turnRemainingMs: Math.max(0, TURN_TIMEOUT_MS - elapsed),
+  };
+}
+
 // Executed by processTimeouts; exported so tests can call it without the clock.
 function syntheticActionFor(gameType: string): string {
   // snakes-ladders: authoritative random roll (neutral, server-side).
@@ -280,13 +304,7 @@ export function processTimeouts(io: IO, now: number): void {
   for (const [, instance] of GAMES) {
     const elapsed = now - (instance.lastActionAt ?? now);
     if (elapsed < TURN_TIMEOUT_MS) continue;
-    if ((instance.state as { winner?: unknown })?.winner != null) continue;
-    // P2-1: skip games/phases that have no benign synthetic timeout action.
-    if (instance.gameType === 'hangman') continue;
-    if (instance.gameType === 'minesweeper' || instance.gameType === 'sea-battle') {
-      const phase = (instance.state as { phase?: string })?.phase;
-      if (phase !== 'playing') continue;
-    }
+    if (!isTurnTimeoutActive(instance)) continue;
     const currentId = computeNextTurnId(instance);
     if (!currentId) continue;
 
@@ -325,6 +343,7 @@ export function processTimeouts(io: IO, now: number): void {
         projectState: stateForClient,
         games: GAMES,
         onAfterGameOver: (id) => evictDisconnectedPlayers(io, id),
+        getTimerMeta: (inst) => getTurnTimerMeta(inst, now),
       });
       if (result.events.some((e) => e.type !== 'error')) {
         io.to(instance.roomId).emit('game:action', {

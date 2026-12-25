@@ -10,6 +10,7 @@ import {
   renameEnginePlayerId,
   computeNextTurnId,
   evictDisconnectedPlayers,
+  getTurnTimerMeta,
 } from './gameService';
 import {
   broadcastPerPlayerState,
@@ -276,11 +277,20 @@ export function registerSocketHandlers(io: IO): void {
       let turnPlayerId: string | undefined;
       const instance = GAMES.get(memberRoom.id);
       const engine = engines[memberRoom.gameType ?? ''];
+      let timerMeta: ReturnType<typeof getTurnTimerMeta> = null;
       if (instance && engine && (memberRoom.state === 'playing' || memberRoom.state === 'finished')) {
         gameSnapshot = stateForClient(instance.gameType, instance.state, socket.id);
         turnPlayerId = computeNextTurnId(instance) ?? undefined;
+        timerMeta = getTurnTimerMeta(instance);
       }
-      callback({ ok: true, room: memberRoom, gameState: gameSnapshot, turnPlayerId });
+      callback({
+        ok: true,
+        room: memberRoom,
+        gameState: gameSnapshot,
+        turnPlayerId,
+        turnRemainingMs: timerMeta?.turnRemainingMs ?? null,
+        turnDurationMs: timerMeta?.turnDurationMs,
+      });
     }));
 
     socket.on('player:ready', safeHandler('player:ready', socket, (data) => {
@@ -435,6 +445,7 @@ export function registerSocketHandlers(io: IO): void {
           games: GAMES,
           actingSocket: socket,
           onAfterGameOver: (id) => evictDisconnectedPlayers(io, id),
+          getTimerMeta: (inst) => getTurnTimerMeta(inst),
         });
       } catch (err) {
         socket.emit('room:error', { message: 'Internal game error' });
@@ -597,7 +608,11 @@ function launchGame(io: IO, roomData: Room): void {
   // Notify whose turn it is
   const currentPlayerId = computeNextTurnId(instance);
   if (currentPlayerId) {
-    io.to(roomData.id).emit('game:action', { type: 'turn', nextPlayerId: currentPlayerId });
+    io.to(roomData.id).emit('game:action', {
+      type: 'turn',
+      nextPlayerId: currentPlayerId,
+      ...(getTurnTimerMeta(instance) ?? {}),
+    });
   }
 }
 

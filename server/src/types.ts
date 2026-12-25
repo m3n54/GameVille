@@ -1,7 +1,7 @@
 export type {
   GameType, Player, Room,
   ServerToClientEvents, ClientToServerEvents,
-  RoomAck, SyncAck, GameAction,
+  RoomAck, SyncAck, TurnTimerMeta, GameAction,
   SnakesLaddersState, HangmanState, HangmanView, Ship, SeaBattleState, SeaBattlePlayerView,
   MinesweeperState, MinesweeperView, Cell,
   MinesweeperDifficulty, MinesweeperMode, CellState,

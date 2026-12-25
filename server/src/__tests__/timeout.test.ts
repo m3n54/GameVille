@@ -8,13 +8,16 @@ import {
   GAMES,
   processTimeouts,
   TURN_TIMEOUT_MS,
+  isTurnTimeoutActive,
+  getTurnTimerMeta,
 } from '../gameService';
+import type { GameInstance } from '../games/base';
 import {
   deleteRoom,
   findByPin,
   getRoom,
 } from '../rooms';
-import type { Room } from '../../../shared/types';
+import type { Room, SyncAck } from '../../../shared/types';
 
 // === TT-1 / WS-D: processTimeouts synthetic-clock regression suite ============
 // Without R-1 wiring, processTimeouts was dead code — these tests boot the
@@ -350,5 +353,74 @@ describe('TT-1: turn timeout synthetic actions (WS-D, audit M-5)', () => {
     await diceEvt;
 
     expect(instance.lastActionAt).toBeGreaterThan(staleAt);
+  }, 15_000);
+});
+
+describe('TurnTimerMeta helpers & sync/reveal metadata', () => {
+  it('isTurnTimeoutActive and getTurnTimerMeta handle playing, config, and finished minesweeper', () => {
+    const baseTime = 1_700_000_000_000;
+    const playingInst: GameInstance = {
+      roomId: 'r1',
+      gameType: 'minesweeper',
+      state: { phase: 'playing', winner: null },
+      playerOrder: ['p1', 'p2'],
+      lastActionAt: baseTime,
+    };
+    expect(isTurnTimeoutActive(playingInst)).toBe(true);
+    expect(getTurnTimerMeta(playingInst, baseTime + 25_000)).toEqual({
+      turnDurationMs: TURN_TIMEOUT_MS,
+      turnRemainingMs: TURN_TIMEOUT_MS - 25_000,
+    });
+    expect(getTurnTimerMeta(playingInst, baseTime + TURN_TIMEOUT_MS + 5_000)).toEqual({
+      turnDurationMs: TURN_TIMEOUT_MS,
+      turnRemainingMs: 0,
+    });
+
+    const configInst: GameInstance = {
+      ...playingInst,
+      state: { phase: 'config', winner: null },
+    };
+    expect(isTurnTimeoutActive(configInst)).toBe(false);
+    expect(getTurnTimerMeta(configInst, baseTime + 1_000)).toBeNull();
+
+    const wonInst: GameInstance = {
+      ...playingInst,
+      state: { phase: 'playing', winner: 'team' },
+    };
+    expect(isTurnTimeoutActive(wonInst)).toBe(false);
+    expect(getTurnTimerMeta(wonInst, baseTime + 1_000)).toBeNull();
+  });
+
+  it('room:sync returns turnDurationMs and accurate turnRemainingMs for active snakes-ladders match', async () => {
+    const { host, roomId } = await startMatch('snakes-ladders');
+    const instance = GAMES.get(roomId);
+    const room = getRoom(roomId);
+    if (!instance || !room) throw new Error('match state missing');
+
+    instance.lastActionAt = Date.now() - 20_000;
+    const sync = await onceAck<SyncAck>(host, 'room:sync', { pin: room.pin });
+
+    expect(sync.ok).toBe(true);
+    expect(sync.turnDurationMs).toBe(TURN_TIMEOUT_MS);
+    expect(typeof sync.turnRemainingMs).toBe('number');
+    expect(sync.turnRemainingMs!).toBeLessThanOrEqual(TURN_TIMEOUT_MS - 20_000);
+    expect(sync.turnRemainingMs!).toBeGreaterThan(TURN_TIMEOUT_MS - 25_000);
+  }, 15_000);
+
+  it('minesweeper tantangan safe reveal attaches turnDurationMs and fresh turnRemainingMs on revealResult', async () => {
+    const { host, roomId } = await startMatch('minesweeper', 'tantangan');
+    const instance = GAMES.get(roomId);
+    if (!instance) throw new Error('GAMES entry missing');
+
+    instance.lastActionAt = Date.now() - 30_000;
+    const revealEvtPromise = waitForGameAction(host, 'revealResult');
+    host.emit('game:action', { type: 'reveal', payload: { row: 0, col: 0 } });
+    const evt = await revealEvtPromise;
+
+    expect(evt.result).toBe('safe');
+    expect(evt.turnDurationMs).toBe(TURN_TIMEOUT_MS);
+    expect(typeof evt.turnRemainingMs).toBe('number');
+    expect(evt.turnRemainingMs as number).toBeGreaterThan(TURN_TIMEOUT_MS - 5_000);
+    expect(evt.turnRemainingMs as number).toBeLessThanOrEqual(TURN_TIMEOUT_MS);
   }, 15_000);
 });
