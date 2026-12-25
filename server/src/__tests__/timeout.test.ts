@@ -423,4 +423,46 @@ describe('TurnTimerMeta helpers & sync/reveal metadata', () => {
     expect(evt.turnRemainingMs as number).toBeGreaterThan(TURN_TIMEOUT_MS - 5_000);
     expect(evt.turnRemainingMs as number).toBeLessThanOrEqual(TURN_TIMEOUT_MS);
   }, 15_000);
+
+  it('launchGame on snakes-ladders emits opening turn with turnDurationMs and turnRemainingMs > 0', async () => {
+    const host = connect();
+    const joiner = connect();
+    await Promise.all([
+      new Promise<void>((resolve) => host.on('connect', resolve)),
+      new Promise<void>((resolve) => joiner.on('connect', resolve)),
+    ]);
+
+    const created = await onceAck<{ ok: boolean; room?: Room }>(host, 'room:create', {
+      name: 'Opening Turn Room',
+      nickname: 'ot-host',
+      color: '#FF9BB5',
+      emoji: '🦊',
+    });
+    expect(created.ok).toBe(true);
+    const room = created.room!;
+    createdRooms.push(room);
+
+    const joined = await onceAck<{ ok: boolean }>(joiner, 'room:join', {
+      pin: room.pin,
+      nickname: 'ot-joiner',
+      color: '#A8D8EA',
+      emoji: '🐢',
+    });
+    expect(joined.ok).toBe(true);
+
+    host.emit('player:ready', { ready: true });
+    joiner.emit('player:ready', { ready: true });
+    host.emit('game:select', { gameType: 'snakes-ladders' });
+    await new Promise((r) => setTimeout(r, 150));
+
+    const openingTurnPromise = waitForGameAction(host, 'turn');
+    host.emit('game:start');
+    const openingTurn = await openingTurnPromise;
+
+    expect(openingTurn.nextPlayerId).toBe(host.id);
+    expect(openingTurn.turnDurationMs).toBe(TURN_TIMEOUT_MS);
+    expect(typeof openingTurn.turnRemainingMs).toBe('number');
+    expect(openingTurn.turnRemainingMs as number).toBeGreaterThan(0);
+    expect(openingTurn.turnRemainingMs as number).toBeLessThanOrEqual(TURN_TIMEOUT_MS);
+  }, 15_000);
 });

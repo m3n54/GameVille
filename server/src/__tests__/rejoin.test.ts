@@ -5,7 +5,7 @@ import type { IOServer } from '../broadcaster';
 import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 import { registerSocketHandlers } from '../socketHandlers';
 import { deleteRoom } from '../rooms';
-import { processExpiredExits } from '../gameService';
+import { processExpiredExits, TURN_TIMEOUT_MS } from '../gameService';
 import type { Room, Player, SnakesLaddersState, SyncAck } from '../../../shared/types';
 
 // === R1 (audit H-3) integration suite ========================================
@@ -323,5 +323,36 @@ describe('R1: grace-period disconnect + mid-game rejoin (audit H-3)', () => {
     newHost.emit('game:action', { type: 'config', payload: { difficulty: 'mudah', mode: 'santai', bombMode: 'fixed' } });
     const evt = await gameStart;
     expect(evt.firstTurnId).toBe(newHost.id);
+  }, 15_000);
+
+  it('broadcasts refreshed turn event with new player ID and timer metadata to surviving client on active-player rejoin', async () => {
+    const host = connect();
+    const joiner = connect();
+    for (const c of [host, joiner]) await waitForConnect(c);
+    const { room, hostToken } = await setupSnakesMatch(host, joiner, 'at-host', 'at-joiner');
+
+    // Host is the active player (turn 0). Host disconnects mid-game.
+    const flaggedUpdate = new Promise<Player[]>((resolve) => joiner.once('player:update', resolve));
+    host.disconnect();
+    await flaggedUpdate;
+
+    // Surviving client (joiner) must receive a turn event with the restored
+    // socket ID and valid timer metadata when host reconnects via room:sync.
+    const newHost = connect();
+    await waitForConnect(newHost);
+    const turnForJoiner = waitForGameAction(joiner, 'turn');
+    const syncAck = await onceAck<SyncAck>(newHost, 'room:sync', {
+      pin: room.pin, nickname: 'at-host', seatToken: hostToken,
+    });
+    expect(syncAck.ok).toBe(true);
+    expect(syncAck.turnPlayerId).toBe(newHost.id);
+
+    const turnEvt = await turnForJoiner;
+    expect(turnEvt.type).toBe('turn');
+    expect(turnEvt.nextPlayerId).toBe(newHost.id);
+    expect(turnEvt.turnDurationMs).toBe(TURN_TIMEOUT_MS);
+    expect(typeof turnEvt.turnRemainingMs).toBe('number');
+    expect(turnEvt.turnRemainingMs as number).toBeGreaterThan(0);
+    expect(turnEvt.turnRemainingMs as number).toBeLessThanOrEqual(TURN_TIMEOUT_MS);
   }, 15_000);
 });

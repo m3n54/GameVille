@@ -36,6 +36,7 @@ export default function RoomPage() {
   const [gameSession, setGameSession] = useState(0);
   const [isRematching, setIsRematching] = useState(false);
   const hasHydratedStateRef = useRef(false);
+  const hasHydratedTurnRef = useRef(false);
   // F9 fix: when the user pastes /room/[pin] but isn't a member yet (new socket,
   // new tab), room:sync fails silently and we should show a join form pre-filled
   // with the PIN, NOT redirect back to landing. Track a brief grace window
@@ -74,6 +75,7 @@ export default function RoomPage() {
       pin,
       (state, turnMeta) => {
         if (state != null) {
+          if (turnMeta) hasHydratedTurnRef.current = true;
           setGameState(state);
           setSyncTurnMeta(turnMeta ?? null);
           setGameActive(true);
@@ -117,6 +119,7 @@ export default function RoomPage() {
   useEffect(() => {
     if (!prevConnected.current && connected && socket) {
       hasHydratedStateRef.current = false;
+      hasHydratedTurnRef.current = false;
       setGameState(null);
       setSyncTurnMeta(null);
       setGameActive(false);
@@ -135,6 +138,7 @@ export default function RoomPage() {
       pin,
       (state, turnMeta) => {
         if (state != null) {
+          if (turnMeta) hasHydratedTurnRef.current = true;
           setGameState(state);
           setSyncTurnMeta(turnMeta ?? null);
           setGameActive(true);
@@ -155,6 +159,7 @@ export default function RoomPage() {
     const onStarted = () => {
       // WS-E + P1-5: clear stale state & winner modal before remounting container
       hasHydratedStateRef.current = false;
+      hasHydratedTurnRef.current = false;
       setGameState(null);
       setSyncTurnMeta(null);
       setGameWinner(null);
@@ -170,6 +175,24 @@ export default function RoomPage() {
         setGameState(state);
       }
     };
+    const onAction = (data: unknown) => {
+      if (hasHydratedTurnRef.current) return;
+      if (!data || typeof data !== 'object') return;
+      const action = data as {
+        type?: unknown;
+        nextPlayerId?: unknown;
+        turnRemainingMs?: unknown;
+        turnDurationMs?: unknown;
+      };
+      if (action.type === 'turn') {
+        hasHydratedTurnRef.current = true;
+        setSyncTurnMeta({
+          turnPlayerId: typeof action.nextPlayerId === 'string' ? action.nextPlayerId : undefined,
+          turnRemainingMs: typeof action.turnRemainingMs === 'number' ? action.turnRemainingMs : null,
+          turnDurationMs: typeof action.turnDurationMs === 'number' ? action.turnDurationMs : undefined,
+        });
+      }
+    };
     const onOver = (data: { winnerId: string; winnerName: string }) => {
       setGameWinner({ id: data.winnerId, name: data.winnerName });
       setGameActive(true);
@@ -178,11 +201,13 @@ export default function RoomPage() {
 
     socket.on('game:started', onStarted);
     socket.on('game:state', onState);
+    socket.on('game:action', onAction);
     socket.on('game:over', onOver);
 
     return () => {
       socket.off('game:started', onStarted);
       socket.off('game:state', onState);
+      socket.off('game:action', onAction);
       socket.off('game:over', onOver);
     };
   }, [socket]);
@@ -202,6 +227,7 @@ export default function RoomPage() {
   const handleLeave = useCallback(() => {
     everHadRoomRef.current = false;
     hasHydratedStateRef.current = false;
+    hasHydratedTurnRef.current = false;
     setGameActive(false);
     setGameState(null);
     setSyncTurnMeta(null);
@@ -211,6 +237,7 @@ export default function RoomPage() {
 
   const handleReturnToLobby = useCallback(() => {
     hasHydratedStateRef.current = false;
+    hasHydratedTurnRef.current = false;
     setGameWinner(null);
     setGameActive(false);
     setGameState(null);

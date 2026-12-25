@@ -571,6 +571,17 @@ function restoreMidGameSeat(
   socket.data.nickname = nickname;
   socket.data.exited = false;
   io.to(room.id).emit('player:update', room.players);
+  if (instance) {
+    const currentTurnId = computeNextTurnId(instance);
+    if (currentTurnId) {
+      const timerMeta = getTurnTimerMeta(instance);
+      io.to(room.id).emit('game:action', {
+        type: 'turn',
+        nextPlayerId: currentTurnId,
+        ...(timerMeta ?? {}),
+      });
+    }
+  }
   console.log(`[Room] Mid-game rejoin: ${nickname} restored in ${room.pin}`);
   return room;
 }
