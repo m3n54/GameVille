@@ -81,6 +81,11 @@ function RoomPageContent() {
   // H5: guard against the mount-sync effect and the reconnect effect both
   // calling `syncRoom`/`spectateRoom` in the same tick.
   const isSyncingRef = useRef(false);
+  const leavingSpectateRef = useRef(false);
+  const spectateEndedReasonRef = useRef(spectateEndedReason);
+  spectateEndedReasonRef.current = spectateEndedReason;
+  const spectateJoinErrorRef = useRef(spectateJoinError);
+  spectateJoinErrorRef.current = spectateJoinError;
   const isSpectatorRef = useRef(isSpectator);
   isSpectatorRef.current = isSpectator;
   const leaveSpectateRef = useRef(leaveSpectate);
@@ -96,7 +101,7 @@ function RoomPageContent() {
   }, []);
 
   const runSpectateSync = useCallback(() => {
-    if (isSyncingRef.current) return;
+    if (isSyncingRef.current || leavingSpectateRef.current) return;
     isSyncingRef.current = true;
     spectateRoom(
       pin,
@@ -143,7 +148,7 @@ function RoomPageContent() {
   // After navigation the component is fresh — ask the server for room state
   // (or join as a spectator when ?spectate=1 is present).
   useEffect(() => {
-    if (!socket || !connected) return;
+    if (!socket || !connected || leavingSpectateRef.current) return;
     if (room && room.pin === pin) {
       if (!wantsSpectate || isSpectator || myId) return;
     }
@@ -189,15 +194,29 @@ function RoomPageContent() {
   // socket.id. Re-sync immediately so membership + game state are restored.
   useEffect(() => {
     if (!prevConnected.current && connected && socket) {
-      hasHydratedStateRef.current = false;
-      hasHydratedTurnRef.current = false;
-      setGameState(null);
-      setSyncTurnMeta(null);
-      setGameActive(false);
-      setGameWinner(null);
+      if (leavingSpectateRef.current) {
+        prevConnected.current = connected;
+        return;
+      }
       if (wantsSpectate || isSpectator) {
+        if (spectateEndedReasonRef.current || spectateJoinErrorRef.current) {
+          prevConnected.current = connected;
+          return;
+        }
+        hasHydratedStateRef.current = false;
+        hasHydratedTurnRef.current = false;
+        setGameState(null);
+        setSyncTurnMeta(null);
+        setGameActive(false);
+        setGameWinner(null);
         runSpectateSync();
       } else {
+        hasHydratedStateRef.current = false;
+        hasHydratedTurnRef.current = false;
+        setGameState(null);
+        setSyncTurnMeta(null);
+        setGameActive(false);
+        setGameWinner(null);
         runPlayerSync();
       }
     }
@@ -289,6 +308,7 @@ function RoomPageContent() {
   }, [leaveRoom]);
 
   const handleLeaveSpectate = useCallback(() => {
+    leavingSpectateRef.current = true;
     everHadRoomRef.current = false;
     hasHydratedStateRef.current = false;
     hasHydratedTurnRef.current = false;
