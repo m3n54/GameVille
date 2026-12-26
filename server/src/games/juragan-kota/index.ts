@@ -783,7 +783,7 @@ export class JuraganKotaEngine extends BaseGame {
     if (pending.kind !== 'pay') {
       return errorResult(state, 'Aksi ini bukan tagihan pembayaran');
     }
-    if (!pending.targetPlayerIds.includes(playerId) || pending.respondedPlayerIds.includes(playerId)) {
+    if (getActiveResponderId(pending) !== playerId) {
       return errorResult(state, 'Bukan giliranmu membayar');
     }
 
@@ -857,7 +857,7 @@ export class JuraganKotaEngine extends BaseGame {
     if (!responder) return errorResult(state, 'Pemain tidak ditemukan');
 
     if (!pending.tolakChain) {
-      if (!pending.targetPlayerIds.includes(playerId) || pending.respondedPlayerIds.includes(playerId)) {
+      if (getActiveResponderId(pending) !== playerId) {
         return errorResult(state, 'Bukan giliranmu menolak aksi ini');
       }
     } else if (pending.tolakChain.responderId !== playerId) {
@@ -951,7 +951,7 @@ export class JuraganKotaEngine extends BaseGame {
     if (pending.kind === 'pay') {
       return errorResult(state, 'Gunakan bayar untuk menyelesaikan tagihan');
     }
-    if (!pending.targetPlayerIds.includes(playerId) || pending.respondedPlayerIds.includes(playerId)) {
+    if (getActiveResponderId(pending) !== playerId) {
       return errorResult(state, 'Bukan giliranmu merespons');
     }
 
@@ -1054,8 +1054,9 @@ export class JuraganKotaEngine extends BaseGame {
       }
       if (actor.hand.length > MAX_HAND_SIZE) {
         const excess = actor.hand.length - MAX_HAND_SIZE;
+        const discardWeight = (c: JuraganCard) => (c.type === 'wildcard' ? 99 : c.value);
         const toDrop = [...actor.hand]
-          .sort((a, b) => a.value - b.value)
+          .sort((a, b) => discardWeight(a) - discardWeight(b))
           .slice(0, excess)
           .map((c) => c.id);
         for (const id of toDrop) {

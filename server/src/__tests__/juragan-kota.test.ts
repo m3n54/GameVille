@@ -720,6 +720,43 @@ describe('JuraganKotaEngine', () => {
   });
 
   describe('8b. Multi-target tolak, 3rd-card pending auto-end, and wildcard transfer', () => {
+    it('enforces sequential active responder order on multi-target traktir and rentDual', () => {
+      const state = makeControlledState(['p1', 'p2', 'p3']);
+      state.players[0]!.hand = [makeCard({ id: 'tr1', type: 'traktir', value: 2 })];
+      state.players[1]!.bank = [makeCard({ id: 'p2m', type: 'money', value: 2 })];
+      state.players[2]!.bank = [makeCard({ id: 'p3m', type: 'money', value: 2 })];
+      state.players[2]!.hand = [makeCard({ id: 'tl3', type: 'tolak', value: 4 })];
+
+      const r1 = engine.handleAction(state, 'p1', { type: 'jk:playAction', payload: { cardId: 'tr1' } });
+      expect(getActiveResponderId(r1.newState.pendingAction)).toBe('p2');
+
+      // Second target (p3) cannot pay or play tolak out of turn while p2 is active responder
+      const outOfTurnPay = engine.handleAction(r1.newState, 'p3', {
+        type: 'jk:respondPay',
+        payload: { cardIds: ['p3m'] },
+      });
+      expect(outOfTurnPay.events[0]?.type).toBe('error');
+
+      const outOfTurnTolak = engine.handleAction(r1.newState, 'p3', { type: 'jk:respondTolak' });
+      expect(outOfTurnTolak.events[0]?.type).toBe('error');
+      expect(r1.newState.pendingAction?.tolakChain).toBeNull();
+
+      // Once active target p2 pays, p3 becomes active responder and can respond cleanly
+      const r2 = engine.handleAction(r1.newState, 'p2', {
+        type: 'jk:respondPay',
+        payload: { cardIds: ['p2m'] },
+      });
+      expect(getActiveResponderId(r2.newState.pendingAction)).toBe('p3');
+
+      const r3 = engine.handleAction(r2.newState, 'p3', {
+        type: 'jk:respondPay',
+        payload: { cardIds: ['p3m'] },
+      });
+      expect(r3.newState.phase).toBe('play');
+      expect(r3.newState.pendingAction).toBeNull();
+      expect(r3.newState.players[0]!.bank.map((c) => c.id)).toEqual(['p2m', 'p3m']);
+    });
+
     it('cancelling one target via tolak in multi-target traktir still requires other target to pay', () => {
       const state = makeControlledState(['p1', 'p2', 'p3']);
       state.players[0]!.hand = [makeCard({ id: 'tr1', type: 'traktir', value: 2 })];
@@ -809,9 +846,10 @@ describe('JuraganKotaEngine', () => {
       expect(s2.newState.players[0]!.properties[0]?.cards.map((c) => c.id)).toEqual(['k1']);
     });
 
-    it('auto-discards lowest-value excess cards and advances turn on pass in play/discard', () => {
+    it('auto-discards lowest-value excess cards while preserving 0M rainbow wildcards on pass in play/discard', () => {
       const state = makeControlledState(['p1', 'p2']);
       state.players[0]!.hand = [
+        makeWild('rainbow', [...ALL_DISTRICTS], 0),
         makeCard({ id: 'hi', type: 'money', value: 10 }),
         makeCard({ id: 'lo1', type: 'money', value: 1 }),
         makeCard({ id: 'lo2', type: 'money', value: 1 }),
@@ -820,8 +858,7 @@ describe('JuraganKotaEngine', () => {
         makeCard({ id: 'm5', type: 'money', value: 5 }),
         makeCard({ id: 'm6', type: 'money', value: 2 }),
         makeCard({ id: 'm7', type: 'money', value: 2 }),
-        makeCard({ id: 'm8', type: 'money', value: 3 }),
-      ]; // 9 cards -> must drop 2 lowest (lo1, lo2)
+      ]; // 9 cards -> must drop 2 lowest non-wildcards (lo1, lo2), keeping rainbow wildcard
       state.phase = 'discard';
 
       const res = engine.handleAction(state, 'p1', { type: 'pass' });
@@ -829,6 +866,7 @@ describe('JuraganKotaEngine', () => {
       expect(res.newState.currentTurn).toBe(1);
       expect(res.newState.players[0]!.hand).toHaveLength(7);
       expect(res.newState.players[0]!.hand.some((c) => c.id === 'lo1' || c.id === 'lo2')).toBe(false);
+      expect(res.newState.players[0]!.hand.some((c) => c.id === 'rainbow')).toBe(true);
       expect(res.newState.players[0]!.hand.some((c) => c.id === 'hi')).toBe(true);
     });
   });
