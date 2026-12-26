@@ -57,6 +57,8 @@ interface UseRoomReturn {
   selectGame: (gameType: GameType) => void;
   startGame: () => void;
   rematchGame: () => void;
+  addBot: () => void;
+  removeBot: (botId: string) => void;
 }
 
 export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvents> | null): UseRoomReturn {
@@ -238,6 +240,33 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     socket?.emit('game:rematch');
   }, [socket]);
 
+  const handleBotAck = useCallback(
+    (promise: Promise<{ ok: boolean; error?: string } | undefined>) => {
+      void promise
+        .then((res) => {
+          if (res && !res.ok && res.error) {
+            setRoomStoreState({ error: res.error });
+          }
+        })
+        .catch(() => {
+          setRoomStoreState({ error: 'Server tidak merespons. Coba lagi.' });
+        });
+    },
+    [],
+  );
+
+  const addBot = useCallback(() => {
+    if (!socket) return;
+    setRoomStoreState({ error: null });
+    handleBotAck(socket.timeout(10_000).emitWithAck('bot:add'));
+  }, [socket, handleBotAck]);
+
+  const removeBot = useCallback((botId: string) => {
+    if (!socket) return;
+    setRoomStoreState({ error: null });
+    handleBotAck(socket.timeout(10_000).emitWithAck('bot:remove', { botId }));
+  }, [socket, handleBotAck]);
+
   return {
     room,
     players,
@@ -254,5 +283,7 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     selectGame,
     startGame,
     rematchGame,
+    addBot,
+    removeBot,
   };
 }
