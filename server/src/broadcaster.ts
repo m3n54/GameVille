@@ -19,6 +19,7 @@ export function broadcastPerPlayerState(
   const room = getRoom(instance.roomId);
   if (!room) return;
   for (const player of room.players) {
+    if (player.isBot) continue;
     const projection = projectState(instance.gameType, instance.state, player.id);
     io.to(player.id).emit('game:state', projection);
   }

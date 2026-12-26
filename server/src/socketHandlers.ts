@@ -11,7 +11,9 @@ import {
   computeNextTurnId,
   evictDisconnectedPlayers,
   getTurnTimerMeta,
+  triggerBotTurn,
 } from './gameService';
+import { cancelBotTurn } from './bots/botRunner';
 import {
   broadcastPerPlayerState,
   dispatchEngineEvents,
@@ -36,6 +38,8 @@ import {
   rebindSocketIndex,
   issueSeatToken,
   verifySeatToken,
+  addBotToRoom,
+  removeBotFromRoom,
 } from './rooms';
 import type { GameType, Room } from './types';
 
@@ -187,6 +191,7 @@ export function registerSocketHandlers(io: IO): void {
       const room = findByPlayer(socket.id);
       if (!room || room.state !== 'finished') return;
       const reset = resetRoomForNewGame(room.id);
+      cancelBotTurn(room.id);
       GAMES.delete(room.id);
       if (reset) {
         io.to(room.id).emit('player:update', reset.players);
@@ -301,6 +306,46 @@ export function registerSocketHandlers(io: IO): void {
       if (room) {
         io.to(room.id).emit('player:update', room.players);
       }
+    }));
+
+    socket.on('bot:add', safeHandler('bot:add', socket, (callback?: (ack: { ok: boolean; error?: string }) => void) => {
+      const reply = (ack: { ok: boolean; error?: string }) => {
+        if (typeof callback === 'function') callback(ack);
+        else if (!ack.ok && ack.error) socket.emit('room:error', { message: ack.error });
+      };
+      if (!allowEvent(`bot:${socket.id}`, 20, 10_000)) {
+        reply({ ok: false, error: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
+      const res = addBotToRoom(socket.id);
+      if (!res.ok) {
+        reply({ ok: false, error: res.error });
+        return;
+      }
+      io.to(res.room.id).emit('player:update', res.room.players);
+      reply({ ok: true });
+    }));
+
+    socket.on('bot:remove', safeHandler('bot:remove', socket, (data, callback?: (ack: { ok: boolean; error?: string }) => void) => {
+      const reply = (ack: { ok: boolean; error?: string }) => {
+        if (typeof callback === 'function') callback(ack);
+        else if (!ack.ok && ack.error) socket.emit('room:error', { message: ack.error });
+      };
+      if (!allowEvent(`bot:${socket.id}`, 20, 10_000)) {
+        reply({ ok: false, error: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
+      if (!data || typeof data !== 'object' || typeof data.botId !== 'string') {
+        reply({ ok: false, error: 'ID bot tidak valid' });
+        return;
+      }
+      const res = removeBotFromRoom(socket.id, data.botId);
+      if (!res.ok) {
+        reply({ ok: false, error: res.error });
+        return;
+      }
+      io.to(res.room.id).emit('player:update', res.room.players);
+      reply({ ok: true });
     }));
 
     socket.on('game:start', safeHandler('game:start', socket, () => {
@@ -444,9 +489,13 @@ export function registerSocketHandlers(io: IO): void {
           projectState: stateForClient,
           games: GAMES,
           actingSocket: socket,
-          onAfterGameOver: (id) => evictDisconnectedPlayers(io, id),
+          onAfterGameOver: (id) => {
+            cancelBotTurn(id);
+            evictDisconnectedPlayers(io, id);
+          },
           getTimerMeta: (inst) => getTurnTimerMeta(inst),
         });
+        triggerBotTurn(io, instance.roomId);
       } catch (err) {
         socket.emit('room:error', { message: 'Internal game error' });
         console.error('Game action error (events):', err);
@@ -582,6 +631,7 @@ function restoreMidGameSeat(
       });
     }
   }
+  triggerBotTurn(io, room.id);
   console.log(`[Room] Mid-game rejoin: ${nickname} restored in ${room.pin}`);
   return room;
 }
@@ -602,6 +652,7 @@ function launchGame(io: IO, roomData: Room): void {
   const engine = engines[roomData.gameType!];
   if (!engine) return;
 
+  cancelBotTurn(roomData.id);
   const playerOrder = roomData.players.map((p) => p.id);
   const instance = createInstance(engine, roomData.id, playerOrder);
 
@@ -625,6 +676,7 @@ function launchGame(io: IO, roomData: Room): void {
       ...(getTurnTimerMeta(instance) ?? {}),
     });
   }
+  triggerBotTurn(io, roomData.id);
 }
 
 function findRoomOfSocket(socketId: string): string | null {

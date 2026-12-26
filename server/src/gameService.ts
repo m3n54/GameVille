@@ -6,6 +6,7 @@ import { SeaBattleEngine, seaBattleView } from './games/sea-battle';
 import { MinesweeperEngine, toView } from './games/minesweeper';
 import { leaveRoom, getRoom, findByPlayer, listRooms, deleteRoom, markPendingExit, expirePendingExits, clearPendingExit, resetRoomForNewGame } from './rooms';
 import { broadcastGameOver, dispatchEngineEvents, type IOServer } from './broadcaster';
+import { cancelBotTurn, cancelAllBotTurns, scheduleBotTurnIfNeeded } from './bots/botRunner';
 import type { TurnTimerMeta } from './types';
 
 // === Domain layer (L2) ======================================================
@@ -31,6 +32,17 @@ export const engines: Record<string, BaseGame> = {
 };
 
 type IO = IOServer;
+
+export function triggerBotTurn(io: IO, roomId: string): void {
+  scheduleBotTurnIfNeeded(io, roomId, {
+    games: GAMES,
+    engines,
+    stateForClient,
+    computeNextTurnId,
+    getTurnTimerMeta,
+    evictDisconnectedPlayers,
+  });
+}
 
 export function evictDisconnectedPlayers(io: IO, roomId: string): void {
   const room = getRoom(roomId);
@@ -109,6 +121,9 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
     const player = room?.players.find((p) => p.id === socketId);
     if (room && player && room.state === 'playing' && GAMES.has(room.id)) {
       markPendingExit(socketId, room, player);
+      if (!room.players.some((p) => !p.isBot && !p.disconnected)) {
+        cancelBotTurn(room.id);
+      }
       io.to(room.id).emit('player:update', room.players);
       return;
     }
@@ -129,6 +144,7 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
 
   // Room is gone (last leaver) → its game instance must go too (H1).
   if (!room) {
+    cancelBotTurn(result.roomId);
     GAMES.delete(result.roomId);
     return;
   }
@@ -142,6 +158,7 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
   // branch dead code and left rooms stuck in 'finished'.
   if (room.state === 'finished') {
     const reset = resetRoomForNewGame(result.roomId);
+    cancelBotTurn(result.roomId);
     GAMES.delete(result.roomId);
     if (reset) {
       io.to(result.roomId).emit('player:update', reset.players);
@@ -174,7 +191,10 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
   if (outcome.gameOver) {
     const winnerState = game.state as { winner?: string | null };
     const wId = winnerState.winner ?? 'none';
-    broadcastGameOver(io, game, wId, stateForClient, GAMES, (id) => evictDisconnectedPlayers(io, id));
+    broadcastGameOver(io, game, wId, stateForClient, GAMES, (id) => {
+      cancelBotTurn(id);
+      evictDisconnectedPlayers(io, id);
+    });
   } else {
     io.to(roomId).emit('game:state', stateForClient(game.gameType, game.state));
     const nextId = computeNextTurnId(game);
@@ -185,6 +205,7 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
         ...(getTurnTimerMeta(game) ?? {}),
       });
     }
+    triggerBotTurn(io, roomId);
   }
 }
 
@@ -342,7 +363,10 @@ export function processTimeouts(io: IO, now: number): void {
       dispatchEngineEvents(io, instance, result.events, {
         projectState: stateForClient,
         games: GAMES,
-        onAfterGameOver: (id) => evictDisconnectedPlayers(io, id),
+        onAfterGameOver: (id) => {
+          cancelBotTurn(id);
+          evictDisconnectedPlayers(io, id);
+        },
         getTimerMeta: (inst) => getTurnTimerMeta(inst, now),
       });
       if (result.events.some((e) => e.type !== 'error')) {
@@ -352,6 +376,7 @@ export function processTimeouts(io: IO, now: number): void {
           timedOutAction: type,
         });
       }
+      triggerBotTurn(io, instance.roomId);
     } catch (err) {
       console.error(`[Timeout:${instance.gameType}] dispatch error`, err);
     }
@@ -380,7 +405,7 @@ function stopTimeoutSweeper(): void {
 // design — the server is single-instance on Render free tier.
 const rateBuckets = new Map<string, number[]>();
 
-const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react'] as const;
+const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react', 'bot'] as const;
 
 // P1-16: O(1) prefix deletes instead of O(N) full-Map key copy & scan.
 export function clearRateLimitsForSocket(socketId: string): void {
@@ -429,6 +454,7 @@ export function sweepRooms(now: number): void {
     } else if (now - room.createdAt <= 2 * 60 * 60 * 1000) {
       continue;
     }
+    cancelBotTurn(room.id);
     GAMES.delete(room.id);
     deleteRoom(room.id);
     console.log(`[Sweeper] Removed stale ${room.state} room ${room.pin}`);
@@ -458,6 +484,7 @@ export function stopAllSweepers(): void {
   stopTimeoutSweeper();
   stopRoomSweeper();
   clearInterval(rateBucketSweeper);
+  cancelAllBotTurns();
 }
 
 export function findGameForSocket(socketId: string): GameInstance | null {
