@@ -12,6 +12,7 @@ export const GAME_PLAYER_REQUIREMENTS: Record<GameType, { min: number; max: numb
   'hangman': { min: 2, max: 4 },
   'sea-battle': { min: 2, max: 2 },
   'minesweeper': { min: 2, max: 4 },
+  'juragan-kota': { min: 2, max: 4 },
 };
 
 // Returns null when the composition is legal, else a player-facing error.

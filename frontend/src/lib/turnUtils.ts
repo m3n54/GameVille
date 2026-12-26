@@ -49,6 +49,9 @@ export function resolveTurnPlayerId(gameType: GameType | null, gameState: unknow
         ? state.currentTurn
         : null;
     }
+
+    default:
+      return null;
   }
 }
 

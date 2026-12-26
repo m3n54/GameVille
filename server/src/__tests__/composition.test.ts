@@ -15,6 +15,8 @@ describe('validateGameComposition (G1)', () => {
     expect(validateGameComposition('hangman', 3)).toBeNull();
     expect(validateGameComposition('minesweeper', 2)).toBeNull();
     expect(validateGameComposition('minesweeper', 4)).toBeNull();
+    expect(validateGameComposition('juragan-kota', 2)).toBeNull();
+    expect(validateGameComposition('juragan-kota', 4)).toBeNull();
   });
 
   it('rejects Sea Battle with more than 2 players (the H2 phantom-forfeit scenario)', () => {
@@ -27,12 +29,13 @@ describe('validateGameComposition (G1)', () => {
     expect(validateGameComposition('snakes-ladders', 5)).toContain('2-4');
     expect(validateGameComposition('hangman', 5)).toContain('2-4');
     expect(validateGameComposition('minesweeper', 5)).toContain('2-4');
+    expect(validateGameComposition('juragan-kota', 5)).toContain('2-4');
   });
 
   it('keeps every registered gameType covered by the table', () => {
     // If a new game is added to the union without a row here, game:start would
     // fall into the 'Mesin permainan tidak tersedia' branch — fail loudly now.
-    const expected = ['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper'];
+    const expected = ['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper', 'juragan-kota'];
     expect(Object.keys(GAME_PLAYER_REQUIREMENTS).sort()).toEqual(expected.sort());
   });
 });

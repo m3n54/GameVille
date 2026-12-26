@@ -5,7 +5,7 @@ import { seaBattleBot } from './strategies/seaBattleBot';
 import { minesweeperBot } from './strategies/minesweeperBot';
 import { hangmanBot } from './strategies/hangmanBot';
 
-const STRATEGIES: Record<GameType, BotStrategy<never>> = {
+const STRATEGIES: Partial<Record<GameType, BotStrategy<never>>> = {
   'snakes-ladders': snakesLaddersBot,
   'sea-battle': seaBattleBot,
   'minesweeper': minesweeperBot,

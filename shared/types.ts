@@ -1,6 +1,6 @@
 // === Room & Player ===
 
-export type GameType = 'snakes-ladders' | 'hangman' | 'sea-battle' | 'minesweeper';
+export type GameType = 'snakes-ladders' | 'hangman' | 'sea-battle' | 'minesweeper' | 'juragan-kota';
 
 export interface Player {
   id: string;
@@ -98,6 +98,25 @@ export type GameAction =
   // mis-sized or pre-damaged fleet.
   | { type: 'placeShips'; payload: { ships: { cells: [number, number][] }[] } }
   | { type: 'pass' }
+  | { type: 'jk:playBank'; payload: { cardId: string } }
+  | { type: 'jk:playProperty'; payload: { cardId: string; color: DistrictColor } }
+  | { type: 'jk:moveWildcard'; payload: { cardId: string; toColor: DistrictColor } }
+  | {
+      type: 'jk:playAction';
+      payload: {
+        cardId: string;
+        color?: DistrictColor;
+        targetPlayerId?: string;
+        targetCardId?: string;
+        myCardId?: string;
+        targetColor?: DistrictColor;
+      };
+    }
+  | { type: 'jk:respondPay'; payload: { cardIds: string[] } }
+  | { type: 'jk:respondAccept' }
+  | { type: 'jk:respondTolak' }
+  | { type: 'jk:discard'; payload: { cardIds: string[] } }
+  | { type: 'jk:endTurn' }
   | {
       type: 'config';
       payload?: {
@@ -275,4 +294,91 @@ export interface MinesweeperView {
   playerOrder: string[];
   chainActive: boolean;
   winner: 'team' | 'none' | null;
+}
+
+// === Juragan Kota (original 80-card Nusantara property card game) ===
+
+export type DistrictColor =
+  | 'kopi'
+  | 'pasar'
+  | 'hiburan'
+  | 'kuliner'
+  | 'pelabuhan'
+  | 'wisata'
+  | 'teknologi'
+  | 'bisnis';
+
+export type JuraganCardType =
+  | 'money'
+  | 'property'
+  | 'wildcard'
+  | 'rentDual'
+  | 'rentWild'
+  | 'draw2'
+  | 'doubleRent'
+  | 'traktir'
+  | 'tagih'
+  | 'sita'
+  | 'tukar'
+  | 'ambilAlih'
+  | 'tolak';
+
+export interface JuraganCard {
+  id: string;
+  type: JuraganCardType;
+  name: string;
+  value: number;
+  colors?: DistrictColor[];
+}
+
+export interface DistrictSet {
+  color: DistrictColor;
+  cards: JuraganCard[];
+}
+
+export interface JuraganTolakChain {
+  initiatorTargetId: string;
+  responderId: string;
+  depth: number;
+}
+
+export type JuraganPendingActionKind = 'pay' | 'sita' | 'tukar' | 'ambilAlih';
+
+export interface JuraganPendingAction {
+  kind: JuraganPendingActionKind;
+  sourcePlayerId: string;
+  targetPlayerIds: string[];
+  respondedPlayerIds: string[];
+  cardName: string;
+  amount?: number;
+  targetCardId?: string;
+  myCardId?: string;
+  targetColor?: DistrictColor;
+  tolakChain?: JuraganTolakChain | null;
+}
+
+export type JuraganPhase = 'play' | 'actionPending' | 'discard' | 'finished';
+
+export interface JuraganPlayerView {
+  id: string;
+  hand?: JuraganCard[];
+  handCount: number;
+  bank: JuraganCard[];
+  properties: DistrictSet[];
+}
+
+// Client-facing anti-cheat projection: deck is stripped (deckCount only) and
+// hand is populated solely for the viewing player (omitted for opponents & spectators).
+export interface JuraganKotaView {
+  players: JuraganPlayerView[];
+  deckCount: number;
+  discardCount: number;
+  discardTop: JuraganCard | null;
+  currentTurn: number;
+  cardsPlayed: number;
+  phase: JuraganPhase;
+  rentMultiplier: number;
+  pendingAction: JuraganPendingAction | null;
+  winner: string | null;
+  lastLog: string;
 }
