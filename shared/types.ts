@@ -14,6 +14,7 @@ export interface Player {
   // window — the seat is kept (turn rotation untouched) until the player
   // rejoins via room:sync or the sweeper forfeits them. undefined = connected.
   disconnected?: boolean;
+  isBot?: boolean;
 }
 
 export interface Room {
@@ -112,6 +113,8 @@ export interface ClientToServerEvents {
   'game:action': (data: GameAction) => void;
   'chat:message': (data: { text: string }) => void;
   'reaction:send': (data: { emoji: string }) => void;
+  'bot:add': (callback?: (ack: { ok: boolean; error?: string }) => void) => void;
+  'bot:remove': (data: { botId: string }, callback?: (ack: { ok: boolean; error?: string }) => void) => void;
 }
 
 // === Game States ===

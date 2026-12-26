@@ -1,6 +1,7 @@
 import { randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { Room, Player, GameType } from './types';
+import { GAME_PLAYER_REQUIREMENTS } from './games/base';
 
 const ROOMS = new Map<string, Room>();
 const PIN_TO_ROOM = new Map<string, string>();
@@ -253,12 +254,23 @@ export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player
     SEAT_TOKENS.delete(seatTokenKey(room.id, removed.nickname));
   }
 
-  // Assign new host if host left
+  // Clean up immediately when only bots remain — bots never become host or hold
+  // an empty finished room open for F9 rejoin.
+  if (room.players.length > 0 && room.players.every((p) => p.isBot)) {
+    ROOMS.delete(room.id);
+    if (PIN_TO_ROOM.get(room.pin) === room.id) PIN_TO_ROOM.delete(room.pin);
+    clearRoomSeatTokens(room.id);
+    return { roomId: room.id };
+  }
+
+  // Assign new host if host left (bots never become host)
   if (room.hostId === socketId && room.players.length > 0) {
-    const nextHost = room.players[0]!;
-    nextHost.isHost = true;
-    room.hostId = nextHost.id;
-    return { roomId: room.id, newHost: nextHost };
+    const nextHost = room.players.find((p) => !p.isBot);
+    if (nextHost) {
+      nextHost.isHost = true;
+      room.hostId = nextHost.id;
+      return { roomId: room.id, newHost: nextHost };
+    }
   }
 
   // Clean up empty rooms — EXCEPT 'finished' rooms, which the F9 rejoin flow
@@ -307,7 +319,9 @@ export function setGameType(socketId: string, gameType: GameType): Room | null {
   if (room.state === 'playing') return null;
   if (room.state === 'finished') {
     room.state = 'waiting';
-    for (const p of room.players) p.isReady = false;
+    for (const p of room.players) {
+      if (!p.isBot) p.isReady = false;
+    }
   }
 
   room.gameType = gameType;
@@ -319,6 +333,7 @@ export function canStartGame(roomId: string): boolean {
   if (!room) return false;
   if (!room.gameType) return false;
   if (room.players.length < 2) return false;
+  if (!room.players.some((p) => !p.isBot)) return false;
   if (room.players.some(p => !p.isReady && !p.isHost)) return false;
   return true;
 }
@@ -336,9 +351,73 @@ export function setRoomState(roomId: string, state: Room['state']): void {
 export function resetRoomForNewGame(roomId: string): Room | null {
   const room = ROOMS.get(roomId);
   if (!room) return null;
-  for (const p of room.players) p.isReady = false;
+  for (const p of room.players) {
+    if (!p.isBot) p.isReady = false;
+  }
   room.state = 'waiting';
   return room;
+}
+
+const BOT_NAMES = ['Bot Budi', 'Bot Sinta', 'Bot Raka', 'Bot Naya', 'Bot Dito', 'Bot Lala'] as const;
+const BOT_COLORS = ['#4ECDC4', '#FFE66D', '#A78BFA', '#34D399', '#FB923C', '#60A5FA'] as const;
+
+/** Maximum player slots allowed in a room based on its selected game type. */
+export function maxSlotsForRoom(room: Room): number {
+  return room.gameType ? GAME_PLAYER_REQUIREMENTS[room.gameType].max : 4;
+}
+
+export type AddBotResult = { ok: true; room: Room; bot: Player } | { ok: false; error: string };
+export type RemoveBotResult = { ok: true; room: Room } | { ok: false; error: string };
+
+/** Add a ready bot player to the host's waiting room if slots remain. */
+export function addBotToRoom(hostSocketId: string): AddBotResult {
+  const room = findByPlayer(hostSocketId);
+  if (!room) return { ok: false, error: 'Kamu belum bergabung di ruang manapun' };
+  if (room.hostId !== hostSocketId) return { ok: false, error: 'Hanya host yang bisa menambah bot' };
+  if (room.state !== 'waiting') return { ok: false, error: 'Bot hanya bisa ditambah di lobby' };
+
+  const maxSlots = maxSlotsForRoom(room);
+  if (room.players.length >= maxSlots) {
+    return { ok: false, error: `Ruang sudah penuh (maksimal ${maxSlots} pemain)` };
+  }
+
+  const takenNames = new Set(room.players.map((p) => p.nickname.trim().toLowerCase()));
+  let nickname: string | undefined = BOT_NAMES.find((n) => !takenNames.has(n.toLowerCase()));
+  if (!nickname) {
+    let idx = 1;
+    while (takenNames.has(`bot #${idx}`)) idx++;
+    nickname = `Bot #${idx}`;
+  }
+
+  const takenColors = new Set(room.players.map((p) => p.color.toLowerCase()));
+  const color = BOT_COLORS.find((c) => !takenColors.has(c.toLowerCase())) ?? BOT_COLORS[room.players.length % BOT_COLORS.length]!;
+
+  const bot: Player = {
+    id: `bot:${uuidv4()}`,
+    nickname,
+    color,
+    emoji: '🤖',
+    isHost: false,
+    isReady: true,
+    isBot: true,
+    joinedAt: Date.now(),
+  };
+  room.players.push(bot);
+  return { ok: true, room, bot };
+}
+
+/** Remove a bot player from the host's waiting room by bot ID. */
+export function removeBotFromRoom(hostSocketId: string, botId: string): RemoveBotResult {
+  const room = findByPlayer(hostSocketId);
+  if (!room) return { ok: false, error: 'Kamu belum bergabung di ruang manapun' };
+  if (room.hostId !== hostSocketId) return { ok: false, error: 'Hanya host yang bisa menghapus bot' };
+  if (room.state !== 'waiting') return { ok: false, error: 'Bot hanya bisa dihapus di lobby' };
+
+  const idx = room.players.findIndex((p) => p.id === botId && p.isBot);
+  if (idx === -1) return { ok: false, error: 'Bot tidak ditemukan' };
+
+  room.players.splice(idx, 1);
+  return { ok: true, room };
 }
 
 export function getRoom(roomId: string): Room | undefined {
