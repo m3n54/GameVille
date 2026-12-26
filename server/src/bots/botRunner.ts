@@ -171,6 +171,7 @@ function executeBotStep(io: IOServer, roomId: string, deps: BotRunnerDeps): void
       onAfterGameOver: (id) => {
         cancelBotTurn(id);
         deps.evictDisconnectedPlayers(io, id);
+        deps.onPublicRoomsChanged?.();
       },
       getTimerMeta: (inst) => deps.getTurnTimerMeta(inst),
     });

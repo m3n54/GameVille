@@ -19,4 +19,5 @@ export interface BotRunnerDeps {
   computeNextTurnId: (instance: GameInstance) => string | null;
   getTurnTimerMeta: (instance: GameInstance, now?: number) => TurnTimerMeta | null;
   evictDisconnectedPlayers: (io: IOServer, roomId: string) => void;
+  onPublicRoomsChanged?: () => void;
 }

@@ -5,14 +5,17 @@ import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 import type { IOServer } from '../broadcaster';
 import { registerSocketHandlers } from '../socketHandlers';
 import { deleteRoom, getRoom } from '../rooms';
-import { clearRoomSpectators, getSpectatorCount } from '../spectators';
-import { GAMES } from '../gameService';
+import { clearRoomSpectators, getSpectatorCount, getSpectatedRoom } from '../spectators';
+import { GAMES, sweepRooms } from '../gameService';
+import { setBotDelayProvider, resetBotDelayProvider } from '../bots/botRunner';
 import type {
   RoomAck,
+  SyncAck,
   SpectateAck,
   PublicRoomSummary,
   SeaBattlePlayerView,
   Player,
+  SnakesLaddersState,
 } from '../../../shared/types';
 
 let httpServer: ReturnType<typeof createServer>;
@@ -62,6 +65,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
+  resetBotDelayProvider();
   for (const c of clients.splice(0)) c.disconnect();
   for (const id of createdRoomIds.splice(0)) {
     GAMES.delete(id);
@@ -304,5 +308,103 @@ describe('Public Rooms & Spectator Mode integration', () => {
     host.emit('room:returnToLobby');
     await waitForCondition(() => endedReason === 'Permainan kembali ke lobby');
     expect(getSpectatorCount(room.id)).toBe(0);
+  });
+
+  it('clears prior spectating when room:sync restores a grace-window seat', async () => {
+    // Room 1: game in progress where p2 disconnects into grace window
+    const h1 = connect();
+    const p2 = connect();
+    // Room 2: another public playing room that the reconnecting socket spectates first
+    const h2 = connect();
+    const p2b = connect();
+    await Promise.all([h1, p2, h2, p2b].map(waitForConnect));
+
+    const r1 = (await emitAck<RoomAck>(h1, 'room:create', { name: 'GraceRoom', nickname: 'H1', color: '#FF6B6B', emoji: '🦊' })).room!;
+    const p2Join = await emitAck<RoomAck>(p2, 'room:join', { pin: r1.pin, nickname: 'Returning', color: '#4ECDC4', emoji: '🐱' });
+    const seatToken = p2Join.seatToken!;
+    const r2 = (await emitAck<RoomAck>(h2, 'room:create', { name: 'OtherSpec', nickname: 'H2', color: '#FF6B6B', emoji: '🦊' })).room!;
+    await emitAck<RoomAck>(p2b, 'room:join', { pin: r2.pin, nickname: 'P2B', color: '#4ECDC4', emoji: '🐱' });
+    createdRoomIds.push(r1.id, r2.id);
+
+    p2.emit('player:ready', { ready: true });
+    p2b.emit('player:ready', { ready: true });
+    h1.emit('game:select', { gameType: 'snakes-ladders' });
+    h2.emit('game:select', { gameType: 'snakes-ladders' });
+    await waitForCondition(() => getRoom(r1.id)?.gameType === 'snakes-ladders' && getRoom(r2.id)?.gameType === 'snakes-ladders');
+
+    await emitAck(h2, 'room:setVisibility', { isPublic: true });
+    h1.emit('game:start');
+    h2.emit('game:start');
+    await waitForCondition(() => GAMES.has(r1.id) && GAMES.has(r2.id));
+
+    // p2 disconnects mid-game -> enters 60s grace window
+    p2.disconnect();
+    await waitForCondition(() => getRoom(r1.id)?.players.some((p) => p.nickname === 'Returning' && p.disconnected) === true);
+
+    // A fresh socket first spectates r2, then reclaims its grace seat in r1 via room:sync
+    const rejoined = connect();
+    await waitForConnect(rejoined);
+    let r2SpecCount = -1;
+    h2.on('spectator:count', (c: number) => { r2SpecCount = c; });
+
+    const specAck = await emitAck<SpectateAck>(rejoined, 'room:spectate', { pin: r2.pin });
+    expect(specAck.ok).toBe(true);
+    await waitForCondition(() => r2SpecCount === 1);
+
+    const syncAck = await emitAck<SyncAck>(rejoined, 'room:sync', {
+      pin: r1.pin,
+      nickname: 'Returning',
+      seatToken,
+    });
+    expect(syncAck.ok).toBe(true);
+
+    // Must no longer be registered as a spectator of r2
+    expect(getSpectatedRoom(rejoined.id!)).toBeUndefined();
+    expect(getSpectatorCount(r2.id)).toBe(0);
+    await waitForCondition(() => r2SpecCount === 0);
+  });
+
+  it('pushes lobby:rooms updates to watchers on bot-triggered gameOver and background sweepRooms', async () => {
+    setBotDelayProvider(() => 10);
+    const watcher = connect();
+    const host = connect();
+    await Promise.all([waitForConnect(watcher), waitForConnect(host)]);
+
+    let lastRooms: PublicRoomSummary[] = [];
+    watcher.on('lobby:rooms', (rooms) => { lastRooms = rooms; });
+    watcher.emit('lobby:watch');
+
+    const room = (await emitAck<RoomAck>(host, 'room:create', { name: 'BotWatch', nickname: 'Host', color: '#FF6B6B', emoji: '🦊' })).room!;
+    createdRoomIds.push(room.id);
+    await emitAck(host, 'bot:add');
+    host.emit('game:select', { gameType: 'snakes-ladders' });
+    await waitForCondition(() => getRoom(room.id)?.gameType === 'snakes-ladders');
+    await emitAck(host, 'room:setVisibility', { isPublic: true });
+    host.emit('game:start');
+    await waitForCondition(() => GAMES.has(room.id));
+    await waitForCondition(() => lastRooms.some((r) => r.pin === room.pin && r.state === 'playing'));
+
+    // Set up ladders 2..7 -> 100 so after host rolls from 10, the bot's roll from 1 wins immediately
+    const inst = GAMES.get(room.id)!;
+    const state = inst.state as SnakesLaddersState;
+    state.snakes = [];
+    state.players[0]!.position = 10;
+    state.players[1]!.position = 1;
+    state.ladders = [
+      [2, 100],
+      [3, 100],
+      [4, 100],
+      [5, 100],
+      [6, 100],
+      [7, 100],
+    ];
+    host.emit('game:action', { type: 'roll' });
+
+    // Watcher should receive updated lobby:rooms showing room state === 'finished' via bot gameOver
+    await waitForCondition(() => lastRooms.some((r) => r.pin === room.pin && r.state === 'finished'));
+
+    // Background sweepRooms removes the stale finished room and notifies watchers
+    sweepRooms(Date.now() + 3 * 60 * 60 * 1000, io);
+    await waitForCondition(() => !lastRooms.some((r) => r.pin === room.pin));
   });
 });

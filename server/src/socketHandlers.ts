@@ -6,6 +6,7 @@ import {
   stateForSpectator,
   isPerPlayerGame,
   endRoomSpectators,
+  setPublicRoomsNotifier,
   processPlayerExit,
   allowEvent,
   findGameForSocket,
@@ -110,6 +111,8 @@ export function registerSocketHandlers(io: IO): void {
     io.to('lobby:watchers').emit('lobby:rooms', summaries);
   };
 
+  setPublicRoomsNotifier(() => broadcastPublicRooms());
+
   const leaveSpectatingIfAny = (sock: GameSocket): void => {
     const removed = removeSpectator(sock.id);
     if (!removed) return;
@@ -124,6 +127,7 @@ export function registerSocketHandlers(io: IO): void {
     // === PUBLIC LOBBY & SPECTATOR EVENTS ===
 
     socket.on('lobby:watch', safeHandler('lobby:watch', socket, () => {
+      if (!allowEvent(`watch:${socket.id}`, 15, 60_000)) return;
       socket.join('lobby:watchers');
       socket.emit('lobby:rooms', listPublicRooms(getSpectatorCount));
     }));
@@ -401,6 +405,7 @@ export function registerSocketHandlers(io: IO): void {
             if (reattach.oldSocketId !== socket.id) {
               io.sockets.sockets.get(reattach.oldSocketId)?.leave(memberRoom.id);
             }
+            leaveSpectatingIfAny(socket);
             socket.data.nickname = nickname;
             socket.data.exited = false;
             socket.join(memberRoom.id);
@@ -414,6 +419,7 @@ export function registerSocketHandlers(io: IO): void {
         const restored = restoreMidGameSeat(io, socket, data.pin, nickname, seatToken);
         if (restored) {
           memberRoom = restored;
+          leaveSpectatingIfAny(socket);
           broadcastPublicRooms();
         }
       }

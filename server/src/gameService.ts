@@ -17,6 +17,16 @@ import type { GameType, TurnTimerMeta } from './types';
 
 export const GAMES = new Map<string, GameInstance>();
 
+let publicRoomsNotifier: (() => void) | null = null;
+
+export function setPublicRoomsNotifier(fn: (() => void) | null): void {
+  publicRoomsNotifier = fn;
+}
+
+export function notifyPublicRoomsChanged(): void {
+  publicRoomsNotifier?.();
+}
+
 // M-1: track sweeper intervals so we can clear them on graceful shutdown
 // (SIGTERM / SIGINT) and on tsx-watch hot-reload. Without this, every reload
 // stacks a fresh setInterval on top of the old one. .unref() alone keeps the
@@ -44,6 +54,7 @@ export function triggerBotTurn(io: IO, roomId: string): void {
     computeNextTurnId,
     getTurnTimerMeta,
     evictDisconnectedPlayers,
+    onPublicRoomsChanged: notifyPublicRoomsChanged,
   });
 }
 
@@ -264,8 +275,12 @@ export const GRACE_MS = 60_000;
 // splices the still-present record → engine.removePlayer → forfeit/game:over
 // or state+turn refresh — exactly what a disconnect did pre-R1.
 export function processExpiredExits(io: IO, now: number): void {
-  for (const expired of expirePendingExits(now, GRACE_MS)) {
+  const expiredList = expirePendingExits(now, GRACE_MS);
+  for (const expired of expiredList) {
     processPlayerExit(io, expired.socketId, { immediate: true });
+  }
+  if (expiredList.length > 0) {
+    notifyPublicRoomsChanged();
   }
 }
 
@@ -411,6 +426,7 @@ export function processTimeouts(io: IO, now: number): void {
         onAfterGameOver: (id) => {
           cancelBotTurn(id);
           evictDisconnectedPlayers(io, id);
+          notifyPublicRoomsChanged();
         },
         getTimerMeta: (inst) => getTurnTimerMeta(inst, now),
       });
@@ -450,7 +466,7 @@ function stopTimeoutSweeper(): void {
 // design — the server is single-instance on Render free tier.
 const rateBuckets = new Map<string, number[]>();
 
-const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react', 'bot', 'spectate', 'visibility'] as const;
+const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react', 'bot', 'spectate', 'visibility', 'watch'] as const;
 
 // P1-16: O(1) prefix deletes instead of O(N) full-Map key copy & scan.
 export function clearRateLimitsForSocket(socketId: string): void {
@@ -491,6 +507,7 @@ rateBucketSweeper.unref();
 const PLAYING_MAX_IDLE_MS = 12 * 60 * 60 * 1000;
 
 export function sweepRooms(now: number, io?: IO): void {
+  let removedAny = false;
   for (const room of listRooms()) {
     if (room.state === 'playing') {
       const game = GAMES.get(room.id);
@@ -507,7 +524,11 @@ export function sweepRooms(now: number, io?: IO): void {
       clearRoomSpectators(room.id);
     }
     deleteRoom(room.id);
+    removedAny = true;
     console.log(`[Sweeper] Removed stale ${room.state} room ${room.pin}`);
+  }
+  if (removedAny) {
+    notifyPublicRoomsChanged();
   }
 }
 
