@@ -163,6 +163,7 @@ describe('Public Rooms & Spectator Mode integration', () => {
     await emitAck(host, 'room:setVisibility', { isPublic: true });
     const waitReject = await emitAck<SpectateAck>(spec, 'room:spectate', { pin: room.pin });
     expect(waitReject.ok).toBe(false);
+    expect(waitReject.error).toBe('Permainan belum dimulai');
 
     // Start game & place ships for both players
     host.emit('game:start');
@@ -282,11 +283,12 @@ describe('Public Rooms & Spectator Mode integration', () => {
     expect(getSpectatorCount(r2.id)).toBe(0);
   });
 
-  it('ends spectators when host returns finished room to lobby', async () => {
+  it('rejects new spectators on finished rooms while keeping existing spectators until returnToLobby', async () => {
     const host = connect();
     const p2 = connect();
     const spec = connect();
-    await Promise.all([waitForConnect(host), waitForConnect(p2), waitForConnect(spec)]);
+    const lateSpec = connect();
+    await Promise.all([waitForConnect(host), waitForConnect(p2), waitForConnect(spec), waitForConnect(lateSpec)]);
 
     const room = (await emitAck<RoomAck>(host, 'room:create', { name: 'LobbyRet', nickname: 'Host', color: '#FF6B6B', emoji: '🦊' })).room!;
     createdRoomIds.push(room.id);
@@ -301,8 +303,16 @@ describe('Public Rooms & Spectator Mode integration', () => {
     const specAck = await emitAck<SpectateAck>(spec, 'room:spectate', { pin: room.pin });
     expect(specAck.ok).toBe(true);
 
-    // Mark room finished (simulating completed match) and return to lobby
+    // Mark room finished (simulating completed match)
     getRoom(room.id)!.state = 'finished';
+
+    // New spectator cannot join an already-finished room
+    const finishedReject = await emitAck<SpectateAck>(lateSpec, 'room:spectate', { pin: room.pin });
+    expect(finishedReject.ok).toBe(false);
+    expect(finishedReject.error).toBe('Permainan sudah selesai');
+    expect(getSpectatorCount(room.id)).toBe(1);
+
+    // Existing spectator remains connected until host returns room to lobby
     let endedReason = '';
     spec.on('spectate:ended', (d) => { endedReason = d.reason; });
     host.emit('room:returnToLobby');

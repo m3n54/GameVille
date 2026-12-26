@@ -189,6 +189,10 @@ export function registerSocketHandlers(io: IO): void {
         callback({ ok: false, error: 'Permainan belum dimulai' });
         return;
       }
+      if (room.state === 'finished') {
+        callback({ ok: false, error: 'Permainan sudah selesai' });
+        return;
+      }
 
       const prevRoomId = getSpectatedRoom(socket.id);
       const added = addSpectator(room.id, socket.id);

@@ -82,6 +82,7 @@ function RoomPageContent() {
   // calling `syncRoom`/`spectateRoom` in the same tick.
   const isSyncingRef = useRef(false);
   const leavingSpectateRef = useRef(false);
+  const mountedRef = useRef(true);
   const spectateEndedReasonRef = useRef(spectateEndedReason);
   spectateEndedReasonRef.current = spectateEndedReason;
   const spectateJoinErrorRef = useRef(spectateJoinError);
@@ -93,7 +94,9 @@ function RoomPageContent() {
 
   // Ensure navigating away via browser Back cleans up spectator membership.
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (isSpectatorRef.current) {
         leaveSpectateRef.current();
       }
@@ -106,7 +109,9 @@ function RoomPageContent() {
     spectateRoom(
       pin,
       (state, turnMeta) => {
+        if (!mountedRef.current || leavingSpectateRef.current) return;
         if (state != null) {
+          hasHydratedStateRef.current = true;
           if (turnMeta) hasHydratedTurnRef.current = true;
           setGameState(state);
           setSyncTurnMeta(turnMeta ?? null);
@@ -115,6 +120,10 @@ function RoomPageContent() {
       },
       (ok, errMsg) => {
         isSyncingRef.current = false;
+        if (!mountedRef.current || leavingSpectateRef.current) {
+          if (ok) leaveSpectate();
+          return;
+        }
         if (ok) {
           everHadRoomRef.current = true;
           setSpectateJoinError(null);
@@ -123,7 +132,7 @@ function RoomPageContent() {
         }
       },
     );
-  }, [pin, spectateRoom]);
+  }, [pin, spectateRoom, leaveSpectate]);
 
   const runPlayerSync = useCallback(() => {
     if (isSyncingRef.current) return;

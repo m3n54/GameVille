@@ -68,6 +68,19 @@ describe('Public room visibility & listing', () => {
     expect(listed[2]?.spectatorCount).toBe(3);
   });
 
+  it('marks finished public rooms as neither joinable nor spectatable', () => {
+    const pubFinished = createRoom({ name: 'Finished', nickname: 'H1', color: '#FF6B6B', emoji: '🦊' }, 'h1');
+    createdRoomIds.push(pubFinished.id);
+    setRoomVisibility('h1', true);
+    setRoomState(pubFinished.id, 'finished');
+
+    const listed = listPublicRooms(() => 0);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.state).toBe('finished');
+    expect(listed[0]?.joinable).toBe(false);
+    expect(listed[0]?.spectatable).toBe(false);
+  });
+
   it('enforces maxSlotsForRoom in joinRoom so Sea Battle rejects a 3rd human', () => {
     const room = createRoom({ name: 'SB', nickname: 'H1', color: '#FF6B6B', emoji: '🦊' }, 'h1');
     createdRoomIds.push(room.id);

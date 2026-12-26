@@ -517,7 +517,7 @@ export function listPublicRooms(getSpectatorCount: (roomId: string) => number): 
       spectatorCount: getSpectatorCount(room.id),
       state: room.state,
       joinable: room.state === 'waiting' && room.players.length < maxPlayers,
-      spectatable: room.state === 'playing' || room.state === 'finished',
+      spectatable: room.state === 'playing',
       createdAt: room.createdAt,
     });
   }
