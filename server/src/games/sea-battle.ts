@@ -406,3 +406,19 @@ export function seaBattleView(state: SeaBattleState, forPlayerId?: string): SeaB
     enemyShipsPlaced: enemyShips.length,
   };
 }
+
+export function seaBattleSpectatorView(state: SeaBattleState): SeaBattlePlayerView {
+  const revealAll = state.winner != null;
+  return {
+    player1Id: state.player1Id,
+    player2Id: state.player2Id,
+    currentTurn: state.currentTurn,
+    phase: state.phase,
+    winner: state.winner,
+    myGrid: revealAll ? state.grid1.map((row) => [...row]) : stripShips(state.grid1),
+    enemyGrid: revealAll ? state.grid2.map((row) => [...row]) : stripShips(state.grid2),
+    myShips: [],
+    enemySunkShips: countSunk(state.ships2),
+    enemyShipsPlaced: state.ships2.length,
+  };
+}

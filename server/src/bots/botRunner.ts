@@ -165,6 +165,8 @@ function executeBotStep(io: IOServer, roomId: string, deps: BotRunnerDeps): void
   try {
     dispatchEngineEvents(io, instance, result.events, {
       projectState: deps.stateForClient,
+      projectSpectatorState: deps.stateForSpectator,
+      isPerPlayer: deps.isPerPlayerGame?.(instance.gameType),
       games: deps.games,
       onAfterGameOver: (id) => {
         cancelBotTurn(id);

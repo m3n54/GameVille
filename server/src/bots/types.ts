@@ -14,6 +14,8 @@ export interface BotRunnerDeps {
   games: Map<string, GameInstance>;
   engines: Record<string, BaseGame>;
   stateForClient: (gameType: string, state: unknown, forPlayerId?: string) => unknown;
+  stateForSpectator?: (gameType: string, state: unknown) => unknown;
+  isPerPlayerGame?: (gameType: string) => boolean;
   computeNextTurnId: (instance: GameInstance) => string | null;
   getTurnTimerMeta: (instance: GameInstance, now?: number) => TurnTimerMeta | null;
   evictDisconnectedPlayers: (io: IOServer, roomId: string) => void;

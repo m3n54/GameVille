@@ -2,12 +2,13 @@ import { GameInstance, BaseGame } from './games/base';
 import { SnakesLaddersEngine } from './games/snakes-ladders';
 import { HangmanEngine, toHangmanView } from './games/hangman';
 import type { HangmanExtendedState } from './games/hangman';
-import { SeaBattleEngine, seaBattleView } from './games/sea-battle';
+import { SeaBattleEngine, seaBattleView, seaBattleSpectatorView } from './games/sea-battle';
 import { MinesweeperEngine, toView } from './games/minesweeper';
 import { leaveRoom, getRoom, findByPlayer, listRooms, deleteRoom, markPendingExit, expirePendingExits, clearPendingExit, resetRoomForNewGame } from './rooms';
-import { broadcastGameOver, dispatchEngineEvents, type IOServer } from './broadcaster';
+import { broadcastGameOver, broadcastGameState, dispatchEngineEvents, type IOServer } from './broadcaster';
 import { cancelBotTurn, cancelAllBotTurns, scheduleBotTurnIfNeeded } from './bots/botRunner';
-import type { TurnTimerMeta } from './types';
+import { spectatorChannel, clearRoomSpectators } from './spectators';
+import type { GameType, TurnTimerMeta } from './types';
 
 // === Domain layer (L2) ======================================================
 // All game-instance lifecycle logic lives here; index.ts stays transport-only.
@@ -38,6 +39,8 @@ export function triggerBotTurn(io: IO, roomId: string): void {
     games: GAMES,
     engines,
     stateForClient,
+    stateForSpectator,
+    isPerPlayerGame,
     computeNextTurnId,
     getTurnTimerMeta,
     evictDisconnectedPlayers,
@@ -58,16 +61,39 @@ export function evictDisconnectedPlayers(io: IO, roomId: string): void {
 }
 
 // === Anti-cheat projection ==================================================
-// Every game:state emit goes through this function:
+// Every game:state emit goes through these projections:
 //   - minesweeper clients never receive the raw grid (hasBomb leaks)
 //   - hangman clients never receive the secret word until game over
-//   - sea-battle clients only see their own grid plus enemy hit/miss marks
-//     (C1 fix — the raw state used to be broadcast verbatim)
+//   - per-player games (e.g. sea-battle) give each player their own view while
+//     spectators receive a stripped neutral view (stateForSpectator)
+export const PER_PLAYER_GAMES: ReadonlySet<GameType> = new Set(['sea-battle']);
+
+export function isPerPlayerGame(gameType: string): boolean {
+  return PER_PLAYER_GAMES.has(gameType as GameType);
+}
+
 export function stateForClient(gameType: string, state: unknown, forPlayerId?: string): unknown {
   if (gameType === 'minesweeper') return toView(state as Parameters<typeof toView>[0]);
   if (gameType === 'hangman') return toHangmanView(state as HangmanExtendedState);
   if (gameType === 'sea-battle') return seaBattleView(state as Parameters<typeof seaBattleView>[0], forPlayerId);
   return state;
+}
+
+export function stateForSpectator(gameType: string, state: unknown): unknown {
+  if (gameType === 'sea-battle') return seaBattleSpectatorView(state as Parameters<typeof seaBattleSpectatorView>[0]);
+  if (gameType === 'minesweeper') return toView(state as Parameters<typeof toView>[0]);
+  if (gameType === 'hangman') return toHangmanView(state as HangmanExtendedState);
+  return state;
+}
+
+export function endRoomSpectators(io: IO, roomId: string, reason: string): void {
+  const channel = spectatorChannel(roomId);
+  const socketIds = clearRoomSpectators(roomId);
+  if (socketIds.length === 0) return;
+  io.to(channel).emit('spectate:ended', { reason });
+  for (const sid of socketIds) {
+    io.sockets?.sockets?.get(sid)?.leave(channel);
+  }
 }
 
 // === Turn resolution ========================================================
@@ -146,6 +172,7 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
   if (!room) {
     cancelBotTurn(result.roomId);
     GAMES.delete(result.roomId);
+    endRoomSpectators(io, result.roomId, 'Ruang telah ditutup');
     return;
   }
 
@@ -161,6 +188,7 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
     cancelBotTurn(result.roomId);
     GAMES.delete(result.roomId);
     if (reset) {
+      endRoomSpectators(io, result.roomId, 'Permainan kembali ke lobby');
       io.to(result.roomId).emit('player:update', reset.players);
       io.to(result.roomId).emit('room:state', reset);
     }
@@ -191,15 +219,29 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
   if (outcome.gameOver) {
     const winnerState = game.state as { winner?: string | null };
     const wId = winnerState.winner ?? 'none';
-    broadcastGameOver(io, game, wId, stateForClient, GAMES, (id) => {
-      cancelBotTurn(id);
-      evictDisconnectedPlayers(io, id);
-    });
+    broadcastGameOver(
+      io,
+      game,
+      wId,
+      stateForClient,
+      GAMES,
+      (id) => {
+        cancelBotTurn(id);
+        evictDisconnectedPlayers(io, id);
+      },
+      {
+        isPerPlayer: isPerPlayerGame(game.gameType),
+        projectSpectatorState: stateForSpectator,
+      },
+    );
   } else {
-    io.to(roomId).emit('game:state', stateForClient(game.gameType, game.state));
+    broadcastGameState(io, game, stateForClient, {
+      isPerPlayer: isPerPlayerGame(game.gameType),
+      projectSpectatorState: stateForSpectator,
+    });
     const nextId = computeNextTurnId(game);
     if (nextId) {
-      io.to(roomId).emit('game:action', {
+      io.to(roomId).to(spectatorChannel(roomId)).emit('game:action', {
         type: 'turn',
         nextPlayerId: nextId,
         ...(getTurnTimerMeta(game) ?? {}),
@@ -362,6 +404,8 @@ export function processTimeouts(io: IO, now: number): void {
     try {
       dispatchEngineEvents(io, instance, result.events, {
         projectState: stateForClient,
+        projectSpectatorState: stateForSpectator,
+        isPerPlayer: isPerPlayerGame(instance.gameType),
         games: GAMES,
         onAfterGameOver: (id) => {
           cancelBotTurn(id);
@@ -370,7 +414,7 @@ export function processTimeouts(io: IO, now: number): void {
         getTimerMeta: (inst) => getTurnTimerMeta(inst, now),
       });
       if (result.events.some((e) => e.type !== 'error')) {
-        io.to(instance.roomId).emit('game:action', {
+        io.to(instance.roomId).to(spectatorChannel(instance.roomId)).emit('game:action', {
           type: 'turnTimeout',
           who: currentId,
           timedOutAction: type,
@@ -405,7 +449,7 @@ function stopTimeoutSweeper(): void {
 // design — the server is single-instance on Render free tier.
 const rateBuckets = new Map<string, number[]>();
 
-const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react', 'bot'] as const;
+const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react', 'bot', 'spectate', 'visibility'] as const;
 
 // P1-16: O(1) prefix deletes instead of O(N) full-Map key copy & scan.
 export function clearRateLimitsForSocket(socketId: string): void {
@@ -445,7 +489,7 @@ rateBucketSweeper.unref();
 // delete (broadcastGameOver normally removed the instance already).
 const PLAYING_MAX_IDLE_MS = 12 * 60 * 60 * 1000;
 
-export function sweepRooms(now: number): void {
+export function sweepRooms(now: number, io?: IO): void {
   for (const room of listRooms()) {
     if (room.state === 'playing') {
       const game = GAMES.get(room.id);
@@ -456,15 +500,20 @@ export function sweepRooms(now: number): void {
     }
     cancelBotTurn(room.id);
     GAMES.delete(room.id);
+    if (io) {
+      endRoomSpectators(io, room.id, 'Ruang telah ditutup');
+    } else {
+      clearRoomSpectators(room.id);
+    }
     deleteRoom(room.id);
     console.log(`[Sweeper] Removed stale ${room.state} room ${room.pin}`);
   }
 }
 
-export function startRoomSweeper(): void {
+export function startRoomSweeper(io?: IO): void {
   // M-1: clear any prior handle so hot-reload does not stack intervals.
   stopRoomSweeper();
-  const handle = setInterval(() => sweepRooms(Date.now()), 10 * 60 * 1000);
+  const handle = setInterval(() => sweepRooms(Date.now(), io), 10 * 60 * 1000);
   handle.unref();
   roomSweeperHandle = handle;
 }
