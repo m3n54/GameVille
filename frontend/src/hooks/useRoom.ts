@@ -3,7 +3,16 @@
 import { useCallback, useRef, useSyncExternalStore, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { Socket } from 'socket.io-client';
-import type { Room, Player, GameType, ServerToClientEvents, ClientToServerEvents, RoomAck, SyncAck } from '@/types';
+import type {
+  Room,
+  Player,
+  GameType,
+  ServerToClientEvents,
+  ClientToServerEvents,
+  RoomAck,
+  SyncAck,
+  SpectateAck,
+} from '@/types';
 import type { SyncTurnMeta } from '@/hooks/useTurnStatus';
 import {
   getRoomStoreState,
@@ -40,6 +49,9 @@ interface UseRoomReturn {
   players: Player[];
   /** Stable self id — matched by saved nickname against room.players. Survives websocket reconnects (socket.id does not). */
   myId: string | null;
+  isSpectator: boolean;
+  spectatorCount: number;
+  spectateEndedReason: string | null;
   error: string | null;
   clearError: () => void;
   /** True between emit and ack — gates the submit buttons against double-clicks. */
@@ -59,6 +71,13 @@ interface UseRoomReturn {
   rematchGame: () => void;
   addBot: () => void;
   removeBot: (botId: string) => void;
+  setRoomVisibility: (isPublic: boolean) => void;
+  spectateRoom: (
+    pin: string,
+    onGameState?: (state: unknown, turnMeta?: SyncTurnMeta) => void,
+    onSettled?: (ok: boolean, error?: string) => void,
+  ) => void;
+  leaveSpectate: () => void;
 }
 
 export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvents> | null): UseRoomReturn {
@@ -69,7 +88,7 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   // useRoom was reset on each fresh mount, dropping the createRoom ack's
   // state and making /room/[pin] think the user wasn't a member.
   const store = useSyncExternalStore(subscribeRoomStore, getRoomStoreState, getRoomStoreState);
-  const { room, myId, error, submitting } = store;
+  const { room, myId, isSpectator, spectatorCount, spectateEndedReason, error, submitting } = store;
   const players = room?.players ?? [];
 
   const myPlayerIdRef = useRef<string | null>(myId);
@@ -89,25 +108,38 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   useEffect(() => {
     if (!socket) return;
     const onRoomState = (updated: Room) => {
-      setRoomStoreState({ room: updated, myId: resolveMyId(updated.players) });
+      setRoomStoreState((s) => ({
+        room: updated,
+        myId: s.isSpectator ? null : resolveMyId(updated.players),
+      }));
     };
     const onPlayerUpdate = (updatedPlayers: Player[]) => {
-      const nextMyId = resolveMyId(updatedPlayers);
-      setRoomStoreState((s) =>
-        s.room
+      setRoomStoreState((s) => {
+        const nextMyId = s.isSpectator ? null : resolveMyId(updatedPlayers);
+        return s.room
           ? { room: { ...s.room, players: updatedPlayers }, myId: nextMyId }
-          : { myId: nextMyId },
-      );
+          : { myId: nextMyId };
+      });
+    };
+    const onSpectatorCount = (count: number) => {
+      setRoomStoreState({ spectatorCount: count });
+    };
+    const onSpectateEnded = (data: { reason: string }) => {
+      setRoomStoreState({ spectateEndedReason: data.reason });
     };
     const onDisconnect = () => {
       setRoomStoreState({ submitting: false });
     };
     socket.on('room:state', onRoomState);
     socket.on('player:update', onPlayerUpdate);
+    socket.on('spectator:count', onSpectatorCount);
+    socket.on('spectate:ended', onSpectateEnded);
     socket.on('disconnect', onDisconnect);
     return () => {
       socket.off('room:state', onRoomState);
       socket.off('player:update', onPlayerUpdate);
+      socket.off('spectator:count', onSpectatorCount);
+      socket.off('spectate:ended', onSpectateEnded);
       socket.off('disconnect', onDisconnect);
     };
   }, [socket, resolveMyId]);
@@ -130,7 +162,13 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     if (!socket) return;
     const cleanNick = nickname.trim();
     saveIdentity({ nickname: cleanNick, color, emoji });
-    setRoomStoreState({ error: null, submitting: true });
+    setRoomStoreState({
+      error: null,
+      submitting: true,
+      isSpectator: false,
+      spectatorCount: 0,
+      spectateEndedReason: null,
+    });
     socket.timeout(10_000).emit('room:create', { name, nickname: cleanNick, color, emoji }, (err: Error | null, res?: RoomAck) => {
       if (!err && res?.ok && res.room) {
         saveIdentity({ nickname: cleanNick, color, emoji, seatToken: res.seatToken });
@@ -138,6 +176,9 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
           submitting: false,
           room: res.room,
           myId: resolveMyId(res.room.players),
+          isSpectator: false,
+          spectatorCount: 0,
+          spectateEndedReason: null,
         });
         router.push(`/room/${res.room.pin}`);
       } else {
@@ -153,7 +194,13 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     if (!socket) return;
     const cleanNick = nickname.trim();
     saveIdentity({ nickname: cleanNick, color, emoji });
-    setRoomStoreState({ error: null, submitting: true });
+    setRoomStoreState({
+      error: null,
+      submitting: true,
+      isSpectator: false,
+      spectatorCount: 0,
+      spectateEndedReason: null,
+    });
     socket.timeout(10_000).emit('room:join', { pin, nickname: cleanNick, color, emoji }, (err: Error | null, res?: RoomAck) => {
       if (!err && res?.ok && res.room) {
         saveIdentity({ nickname: cleanNick, color, emoji, seatToken: res.seatToken });
@@ -161,6 +208,9 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
           submitting: false,
           room: res.room,
           myId: resolveMyId(res.room.players),
+          isSpectator: false,
+          spectatorCount: 0,
+          spectateEndedReason: null,
         });
         router.push(`/room/${res.room.pin}`);
       } else {
@@ -192,6 +242,8 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
             setRoomStoreState({
               room: response.room,
               myId: resolveMyId(response.room.players),
+              isSpectator: false,
+              spectateEndedReason: null,
             });
             if (onGameState && response.gameState != null) {
               onGameState(response.gameState, {
@@ -211,7 +263,14 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
 
   const leaveRoom = useCallback(() => {
     socket?.emit('room:leave');
-    setRoomStoreState({ room: null, myId: null, error: null });
+    setRoomStoreState({
+      room: null,
+      myId: null,
+      isSpectator: false,
+      spectatorCount: 0,
+      spectateEndedReason: null,
+      error: null,
+    });
   }, [socket]);
 
   const returnToLobby = useCallback(() => {
@@ -240,7 +299,7 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     socket?.emit('game:rematch');
   }, [socket]);
 
-  const handleBotAck = useCallback(
+  const handleAckError = useCallback(
     (promise: Promise<{ ok: boolean; error?: string } | undefined>) => {
       void promise
         .then((res) => {
@@ -258,19 +317,87 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   const addBot = useCallback(() => {
     if (!socket) return;
     setRoomStoreState({ error: null });
-    handleBotAck(socket.timeout(10_000).emitWithAck('bot:add'));
-  }, [socket, handleBotAck]);
+    handleAckError(socket.timeout(10_000).emitWithAck('bot:add'));
+  }, [socket, handleAckError]);
 
   const removeBot = useCallback((botId: string) => {
     if (!socket) return;
     setRoomStoreState({ error: null });
-    handleBotAck(socket.timeout(10_000).emitWithAck('bot:remove', { botId }));
-  }, [socket, handleBotAck]);
+    handleAckError(socket.timeout(10_000).emitWithAck('bot:remove', { botId }));
+  }, [socket, handleAckError]);
+
+  const setRoomVisibility = useCallback((isPublic: boolean) => {
+    if (!socket) return;
+    setRoomStoreState({ error: null });
+    handleAckError(socket.timeout(10_000).emitWithAck('room:setVisibility', { isPublic }));
+  }, [socket, handleAckError]);
+
+  const spectateRoom = useCallback(
+    (
+      pin: string,
+      onGameState?: (state: unknown, turnMeta?: SyncTurnMeta) => void,
+      onSettled?: (ok: boolean, error?: string) => void,
+    ) => {
+      if (!socket) {
+        onSettled?.(false, 'Koneksi belum siap');
+        return;
+      }
+      setRoomStoreState({ error: null, spectateEndedReason: null });
+      socket
+        .timeout(10_000)
+        .emit('room:spectate', { pin }, (err: Error | null, res?: SpectateAck) => {
+          if (!err && res?.ok && res.room) {
+            setRoomStoreState({
+              room: res.room,
+              myId: null,
+              isSpectator: true,
+              spectatorCount: res.spectatorCount ?? 0,
+              spectateEndedReason: null,
+              error: null,
+            });
+            if (onGameState && res.gameState != null) {
+              onGameState(res.gameState, {
+                turnPlayerId: res.turnPlayerId,
+                turnRemainingMs: res.turnRemainingMs,
+                turnDurationMs: res.turnDurationMs,
+              });
+            }
+            onSettled?.(true);
+          } else {
+            const msg = err
+              ? 'Server tidak merespons. Coba lagi.'
+              : (res?.error ?? 'Gagal menonton ruang');
+            setRoomStoreState({
+              error: msg,
+              isSpectator: false,
+              spectatorCount: 0,
+            });
+            onSettled?.(false, msg);
+          }
+        });
+    },
+    [socket],
+  );
+
+  const leaveSpectate = useCallback(() => {
+    socket?.emit('room:leaveSpectate');
+    setRoomStoreState({
+      room: null,
+      myId: null,
+      isSpectator: false,
+      spectatorCount: 0,
+      spectateEndedReason: null,
+      error: null,
+    });
+  }, [socket]);
 
   return {
     room,
     players,
     myId,
+    isSpectator,
+    spectatorCount,
+    spectateEndedReason,
     error,
     submitting,
     clearError,
@@ -285,5 +412,8 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     rematchGame,
     addBot,
     removeBot,
+    setRoomVisibility,
+    spectateRoom,
+    leaveSpectate,
   };
 }

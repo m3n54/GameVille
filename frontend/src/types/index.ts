@@ -1,5 +1,5 @@
 export type {
-  GameType, Player, Room,
+  GameType, Player, Room, PublicRoomSummary, SpectateAck,
   ServerToClientEvents, ClientToServerEvents,
   RoomAck, SyncAck, TurnTimerMeta, GameAction,
   SnakesLaddersState, HangmanState, HangmanView, Ship, SeaBattleState, SeaBattlePlayerView,

@@ -5,6 +5,9 @@ import type { Room } from '@/types';
 interface RoomStoreState {
   room: Room | null;
   myId: string | null;
+  isSpectator: boolean;
+  spectatorCount: number;
+  spectateEndedReason: string | null;
   error: string | null;
   submitting: boolean;
 }
@@ -14,6 +17,9 @@ interface RoomStoreState {
 let state: RoomStoreState = {
   room: null,
   myId: null,
+  isSpectator: false,
+  spectatorCount: 0,
+  spectateEndedReason: null,
   error: null,
   submitting: false,
 };
