@@ -1,0 +1,53 @@
+# GameVille All-in-One — Single-container production image
+# Runs Next.js standalone (127.0.0.1:3002) behind Express + Socket.IO (0.0.0.0:3000)
+# Note: Root Dockerfile remains backend-only for Hugging Face Spaces.
+
+# ── Stage 1: Build backend (TypeScript -> JS) ────────────────────────────────
+FROM node:20-alpine AS server-build
+WORKDIR /app/server
+COPY server/package.json server/package-lock.json ./
+RUN npm ci
+COPY server ./
+COPY shared /app/shared
+RUN npm run build
+RUN npm prune --omit=dev
+
+# ── Stage 2: Build frontend (Next.js standalone) ─────────────────────────────
+FROM node:20-alpine AS frontend-build
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend ./
+COPY shared /app/shared
+ARG NEXT_PUBLIC_SERVER_URL=same-origin
+ENV NEXT_PUBLIC_SERVER_URL=$NEXT_PUBLIC_SERVER_URL
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+
+# ── Stage 3: Minimal production runtime ──────────────────────────────────────
+FROM node:20-alpine AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV PORT=3000
+
+# Backend compiled output + production dependencies
+COPY --from=server-build /app/server/dist /app/server/dist
+COPY --from=server-build /app/server/node_modules /app/server/node_modules
+COPY --from=server-build /app/server/package.json /app/server/package.json
+
+# Frontend standalone server + static assets + public files
+COPY --from=frontend-build /app/frontend/.next/standalone /app/frontend
+COPY --from=frontend-build /app/frontend/.next/static /app/frontend/.next/static
+COPY --from=frontend-build /app/frontend/public /app/frontend/public
+
+# Startup entrypoint (defensively strip CR and ensure executable bit)
+COPY scripts/start-all-in-one.sh /app/scripts/start-all-in-one.sh
+RUN sed -i 's/\r$//' /app/scripts/start-all-in-one.sh && chmod +x /app/scripts/start-all-in-one.sh
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:${PORT:-3000}/health || exit 1
+
+CMD ["/app/scripts/start-all-in-one.sh"]

@@ -1,44 +1,33 @@
 import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
-import cors from 'cors';
+import cors, { type CorsOptionsDelegate } from 'cors';
 import type { ClientToServerEvents, ServerToClientEvents, SocketData } from './types';
 import { registerSocketHandlers } from './socketHandlers';
 import { startRoomSweeper, startExitSweeper, startTimeoutSweeper, stopAllSweepers } from './gameService';
 import { listPublicRooms, listRooms } from './rooms';
 import { getSpectatorCount } from './spectators';
+import {
+  parseCorsOrigins,
+  extractRequestHost,
+  isOriginAllowed,
+  createInternalProxyMiddleware,
+} from './corsConfig';
 
-// === CORS (deploy F4) =======================================================
+// === CORS & Optional Single-Container Internal Proxy ========================
 // Comma-separated origin list. Entries of the form `https://*.domain.tld` are
-// treated as suffix wildcards — needed because Vercel preview deployments get
-// per-PR subdomains that a single pinned origin would reject.
-const corsOrigins = (process.env.CORS_ORIGIN || 'http://localhost:3000')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+// treated as suffix wildcards (needed for Vercel preview deployments).
+// When NEXT_INTERNAL_URL is set (all-in-one Docker mode), single-origin requests
+// matching Host / X-Forwarded-Host are also allowed so VPS IPs, custom domains,
+// and Cloudflare Tunnels work out-of-the-box without loosening cross-origin CORS.
+const NEXT_INTERNAL_URL = process.env.NEXT_INTERNAL_URL?.trim() || '';
+const corsOrigins = parseCorsOrigins(process.env.CORS_ORIGIN);
 
-function isOriginAllowed(origin: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return false;
-  }
-  if (parsed.origin !== origin) return false;
-  return corsOrigins.some((allowed) => {
-    if (allowed.startsWith('https://*.')) {
-      if (parsed.protocol !== 'https:' || parsed.port !== '') return false;
-      const baseDomain = allowed.slice('https://*.'.length);
-      return parsed.hostname.endsWith(`.${baseDomain}`) && parsed.hostname.length > baseDomain.length + 1;
-    }
-    return allowed === origin;
-  });
-}
-
-const corsOriginFn = (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-  // Allow non-browser tools (no Origin header) plus anything on the list.
-  if (!origin || isOriginAllowed(origin)) return callback(null, true);
-  callback(null, false);
+const corsOptionsDelegate: CorsOptionsDelegate = (req, callback) => {
+  const origin = req.headers.origin;
+  const reqHost = NEXT_INTERNAL_URL ? extractRequestHost(req.headers) : undefined;
+  const allowed = !origin || isOriginAllowed(origin, corsOrigins, reqHost);
+  callback(null, { origin: allowed, methods: ['GET', 'POST'] });
 };
 
 const app = express();
@@ -49,11 +38,19 @@ app.use((_req, res, next) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   next();
 });
-app.use(cors({ origin: corsOriginFn }));
+app.use(cors(corsOptionsDelegate));
 
 const httpServer = createServer(app);
 const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(httpServer, {
-  cors: { origin: corsOriginFn, methods: ['GET', 'POST'] },
+  cors: corsOptionsDelegate,
+  allowRequest: (req, callback) => {
+    const origin = req.headers.origin;
+    const reqHost = NEXT_INTERNAL_URL ? extractRequestHost(req.headers) : undefined;
+    if (!origin || isOriginAllowed(origin, corsOrigins, reqHost)) {
+      return callback(null, true);
+    }
+    callback('Origin not allowed', false);
+  },
   transports: ['websocket', 'polling'],
   maxHttpBufferSize: 64 * 1024, // M5: payloads beyond chat-sized input are abuse
 });
@@ -65,6 +62,10 @@ app.get('/health', (_req, res) => {
 app.get('/api/rooms/public', (_req, res) => {
   res.json(listPublicRooms(getSpectatorCount));
 });
+
+if (NEXT_INTERNAL_URL) {
+  app.use(createInternalProxyMiddleware(NEXT_INTERNAL_URL));
+}
 
 startRoomSweeper(io);
 // R1 (audit H-3): forfeit mid-game grace exits once GRACE_MS passes — the
