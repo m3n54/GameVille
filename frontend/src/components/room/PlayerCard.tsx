@@ -6,9 +6,11 @@ import type { Player } from '@/types';
 interface PlayerCardProps {
   player: Player;
   isMe: boolean;
+  canRemove?: boolean;
+  onRemove?: () => void;
 }
 
-export default function PlayerCard({ player, isMe }: PlayerCardProps) {
+export default function PlayerCard({ player, isMe, canRemove = false, onRemove }: PlayerCardProps) {
   return (
     <motion.div
       initial={{ scale: 0 }}
@@ -24,6 +26,11 @@ export default function PlayerCard({ player, isMe }: PlayerCardProps) {
           {player.nickname}
           {isMe && ' (Kamu)'}
           {player.isHost && ' 👑'}
+          {player.isBot && (
+            <span className="bg-indigo-100 text-indigo-700 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full ml-1.5 align-middle">
+              BOT
+            </span>
+          )}
         </p>
         <div className="flex items-center gap-2 mt-1">
           <div
@@ -42,6 +49,17 @@ export default function PlayerCard({ player, isMe }: PlayerCardProps) {
           )}
         </div>
       </div>
+      {canRemove && player.isBot && onRemove && (
+        <button
+          type="button"
+          onClick={onRemove}
+          aria-label={`Hapus ${player.nickname}`}
+          title="Hapus Bot"
+          className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors"
+        >
+          ✕
+        </button>
+      )}
     </motion.div>
   );
 }

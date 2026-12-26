@@ -14,6 +14,7 @@ import ConnectionStatus from '@/components/room/ConnectionStatus';
 import GameErrorBanner from '@/components/room/GameErrorBanner';
 import TurnStatusBar from '@/components/room/TurnStatusBar';
 import CopyRoomActions from '@/components/room/CopyRoomActions';
+import { getMaxPlayersForGame, canAddBot } from '@/lib/botUtils';
 import type { SyncTurnMeta } from '@/hooks/useTurnStatus';
 import dynamic from 'next/dynamic';
 import JoinRoom from '@/components/lobby/JoinRoom';
@@ -28,7 +29,7 @@ export default function RoomPage() {
   const params = useParams();
   const pin = params.pin as string;
   const { socket, connected, reconnecting } = useSocket();
-  const { room, players, myId, error, clearError, leaveRoom, returnToLobby, toggleReady, selectGame, startGame, rematchGame, syncRoom, joinRoom, submitting } = useRoom(socket);
+  const { room, players, myId, error, clearError, leaveRoom, returnToLobby, toggleReady, selectGame, startGame, rematchGame, syncRoom, joinRoom, addBot, removeBot, submitting } = useRoom(socket);
   const [gameState, setGameState] = useState<unknown>(null);
   const [syncTurnMeta, setSyncTurnMeta] = useState<SyncTurnMeta | null>(null);
   const [gameActive, setGameActive] = useState(false);
@@ -399,7 +400,15 @@ export default function RoomPage() {
                   <CopyRoomActions pin={pin} />
                 </div>
               </div>
-              <PlayerList players={players} myId={myId} />
+              <PlayerList
+                players={players}
+                myId={myId}
+                maxPlayers={getMaxPlayersForGame(room.gameType)}
+                canManageBots={isHost && room.state === 'waiting'}
+                canAddBot={canAddBot(players, room.gameType, isHost, room.state)}
+                onAddBot={addBot}
+                onRemoveBot={removeBot}
+              />
             </Card>
 
             <Card title="🎯 Pilih Game">
