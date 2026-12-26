@@ -11,3 +11,9 @@ docs
 server/dist
 server/src/__tests__
 recent_diff.txt
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example

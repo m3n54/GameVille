@@ -4,21 +4,59 @@ import type { RequestHandler } from 'express';
 
 const VALID_HOST_RE = /^[a-z0-9.\-:\[\]]+$/i;
 
-const REQUEST_HOP_BY_HOP_HEADERS = new Set([
+// RFC 7230 §6.1 hop-by-hop headers (plus non-standard proxy-connection)
+const HOP_BY_HOP_HEADERS = new Set([
   'connection',
   'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
   'proxy-connection',
   'te',
   'trailer',
+  'transfer-encoding',
   'upgrade',
 ]);
 
-const RESPONSE_SKIP_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'transfer-encoding',
-  'x-powered-by',
-]);
+function collectConnectionHeaderTokens(connectionHeader: string | string[] | undefined): Set<string> {
+  const tokens = new Set<string>();
+  if (!connectionHeader) return tokens;
+  const entries = Array.isArray(connectionHeader) ? connectionHeader : [connectionHeader];
+  for (const entry of entries) {
+    for (const part of entry.split(',')) {
+      const token = part.trim().toLowerCase();
+      if (token) tokens.add(token);
+    }
+  }
+  return tokens;
+}
+
+function mergeVaryHeaders(
+  existing: number | string | string[] | undefined,
+  incoming: string | string[],
+): string {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+
+  const pushValues = (raw: number | string | string[] | undefined): void => {
+    if (raw === undefined) return;
+    const list = Array.isArray(raw) ? raw : [String(raw)];
+    for (const item of list) {
+      for (const part of item.split(',')) {
+        const token = part.trim();
+        if (!token) continue;
+        const lower = token.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          merged.push(token);
+        }
+      }
+    }
+  };
+
+  pushValues(existing);
+  pushValues(incoming);
+  return merged.join(', ');
+}
 
 export function parseCorsOrigins(raw?: string): string[] {
   const source = raw && raw.trim().length > 0 ? raw : 'http://localhost:3000';
@@ -43,10 +81,19 @@ export function extractRequestHost(headers: IncomingHttpHeaders): string | undef
   return host.toLowerCase();
 }
 
+export function extractRequestProto(headers: IncomingHttpHeaders): 'http' | 'https' | undefined {
+  const raw = headers['x-forwarded-proto'];
+  const firstHeader = Array.isArray(raw) ? raw[0] : raw;
+  const proto = firstHeader?.split(',')[0]?.trim().toLowerCase();
+  if (proto === 'http' || proto === 'https') return proto;
+  return undefined;
+}
+
 export function isOriginAllowed(
   origin: string,
   allowedOrigins: readonly string[],
   requestHost?: string,
+  requestProto?: 'http' | 'https',
 ): boolean {
   let parsed: URL;
   try {
@@ -74,6 +121,9 @@ export function isOriginAllowed(
 
   const normalizedReqHost = requestHost?.trim().toLowerCase();
   if (normalizedReqHost && VALID_HOST_RE.test(normalizedReqHost)) {
+    if (requestProto && parsed.protocol !== `${requestProto}:`) {
+      return false;
+    }
     const parsedHost = parsed.host.toLowerCase();
     if (parsedHost === normalizedReqHost) return true;
     // Handle reverse proxies that explicitly include default ports (:80 / :443).
@@ -89,12 +139,13 @@ export function isOriginAllowed(
 }
 
 function isBackendOwnedPath(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
   return (
-    pathname === '/health' ||
-    pathname === '/api' ||
-    pathname.startsWith('/api/') ||
-    pathname === '/socket.io' ||
-    pathname.startsWith('/socket.io/')
+    lower === '/health' ||
+    lower === '/api' ||
+    lower.startsWith('/api/') ||
+    lower === '/socket.io' ||
+    lower.startsWith('/socket.io/')
   );
 }
 
@@ -116,9 +167,15 @@ export function createInternalProxyMiddleware(nextInternalUrl: string): RequestH
       return next();
     }
 
+    const reqConnTokens = collectConnectionHeaderTokens(req.headers.connection);
     const forwardedHeaders: IncomingHttpHeaders = {};
     for (const [key, value] of Object.entries(req.headers)) {
-      if (value !== undefined && !REQUEST_HOP_BY_HOP_HEADERS.has(key.toLowerCase())) {
+      const lowerKey = key.toLowerCase();
+      if (
+        value !== undefined &&
+        !HOP_BY_HOP_HEADERS.has(lowerKey) &&
+        !reqConnTokens.has(lowerKey)
+      ) {
         forwardedHeaders[key] = value;
       }
     }
@@ -140,11 +197,40 @@ export function createInternalProxyMiddleware(nextInternalUrl: string): RequestH
         timeout: 30_000,
       },
       (proxyRes) => {
+        const resConnTokens = collectConnectionHeaderTokens(proxyRes.headers.connection);
         for (const [key, value] of Object.entries(proxyRes.headers)) {
-          if (value !== undefined && !RESPONSE_SKIP_HEADERS.has(key.toLowerCase())) {
-            res.setHeader(key, value);
+          if (value === undefined) continue;
+          const lowerKey = key.toLowerCase();
+          if (
+            HOP_BY_HOP_HEADERS.has(lowerKey) ||
+            resConnTokens.has(lowerKey) ||
+            lowerKey === 'x-powered-by'
+          ) {
+            continue;
           }
+          if (lowerKey === 'vary') {
+            const mergedVary = mergeVaryHeaders(res.getHeader('vary'), value);
+            if (mergedVary) res.setHeader('Vary', mergedVary);
+            continue;
+          }
+          res.setHeader(key, value);
         }
+
+        proxyRes.on('error', (err) => {
+          console.error('[GameVille Proxy] Upstream response stream error:', err.message);
+          if (!res.headersSent && !res.destroyed) {
+            res.status(502).type('text/plain').send('Bad Gateway');
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        });
+
+        proxyRes.on('close', () => {
+          if (!proxyRes.complete && !res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        });
+
         res.status(proxyRes.statusCode ?? 502);
         proxyRes.pipe(res);
       },
@@ -156,11 +242,15 @@ export function createInternalProxyMiddleware(nextInternalUrl: string): RequestH
 
     proxyReq.on('error', (err) => {
       console.error('[GameVille Proxy] Upstream error:', err.message);
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.destroyed) {
         res.status(502).type('text/plain').send('Bad Gateway');
-      } else if (!res.writableEnded) {
-        res.end();
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
       }
+    });
+
+    req.on('error', () => {
+      proxyReq.destroy();
     });
 
     res.on('close', () => {

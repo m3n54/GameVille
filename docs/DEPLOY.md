@@ -78,6 +78,8 @@ play.domainkamu.com {
 }
 ```
 
+> **Catatan Keamanan Reverse Proxy:** Pastikan reverse proxy (Nginx, Traefik, HAProxy, dll.) **menimpa (*overwrite*)** header `X-Forwarded-Host` dan `X-Forwarded-Proto` dari klien (bukan menambahkannya/*append*), agar validasi single-origin tidak dapat dipalsukan oleh klien eksternal. Caddy dan Cloudflare Tunnel melakukan overwrite ini secara default; pada Nginx gunakan `proxy_set_header X-Forwarded-Host $host;` dan `proxy_set_header X-Forwarded-Proto $scheme;`.
+
 ---
 
 ## Opsi 2: Vercel (Frontend) + Hugging Face Spaces (Backend)

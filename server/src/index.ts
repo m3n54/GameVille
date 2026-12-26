@@ -10,6 +10,7 @@ import { getSpectatorCount } from './spectators';
 import {
   parseCorsOrigins,
   extractRequestHost,
+  extractRequestProto,
   isOriginAllowed,
   createInternalProxyMiddleware,
 } from './corsConfig';
@@ -18,15 +19,17 @@ import {
 // Comma-separated origin list. Entries of the form `https://*.domain.tld` are
 // treated as suffix wildcards (needed for Vercel preview deployments).
 // When NEXT_INTERNAL_URL is set (all-in-one Docker mode), single-origin requests
-// matching Host / X-Forwarded-Host are also allowed so VPS IPs, custom domains,
-// and Cloudflare Tunnels work out-of-the-box without loosening cross-origin CORS.
+// matching Host / X-Forwarded-Host (+ X-Forwarded-Proto when present) are also
+// allowed so VPS IPs, custom domains, and Cloudflare Tunnels work out-of-the-box
+// without loosening cross-origin CORS.
 const NEXT_INTERNAL_URL = process.env.NEXT_INTERNAL_URL?.trim() || '';
 const corsOrigins = parseCorsOrigins(process.env.CORS_ORIGIN);
 
 const corsOptionsDelegate: CorsOptionsDelegate = (req, callback) => {
   const origin = req.headers.origin;
   const reqHost = NEXT_INTERNAL_URL ? extractRequestHost(req.headers) : undefined;
-  const allowed = !origin || isOriginAllowed(origin, corsOrigins, reqHost);
+  const reqProto = NEXT_INTERNAL_URL ? extractRequestProto(req.headers) : undefined;
+  const allowed = !origin || isOriginAllowed(origin, corsOrigins, reqHost, reqProto);
   callback(null, { origin: allowed, methods: ['GET', 'POST'] });
 };
 
@@ -38,7 +41,13 @@ app.use((_req, res, next) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   next();
 });
-app.use(cors(corsOptionsDelegate));
+if (NEXT_INTERNAL_URL) {
+  // Scope Express CORS to backend-owned routes so Next.js OPTIONS requests pass through untouched.
+  app.use('/health', cors(corsOptionsDelegate));
+  app.use('/api', cors(corsOptionsDelegate));
+} else {
+  app.use(cors(corsOptionsDelegate));
+}
 
 const httpServer = createServer(app);
 const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(httpServer, {
@@ -46,7 +55,8 @@ const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string,
   allowRequest: (req, callback) => {
     const origin = req.headers.origin;
     const reqHost = NEXT_INTERNAL_URL ? extractRequestHost(req.headers) : undefined;
-    if (!origin || isOriginAllowed(origin, corsOrigins, reqHost)) {
+    const reqProto = NEXT_INTERNAL_URL ? extractRequestProto(req.headers) : undefined;
+    if (!origin || isOriginAllowed(origin, corsOrigins, reqHost, reqProto)) {
       return callback(null, true);
     }
     callback('Origin not allowed', false);
