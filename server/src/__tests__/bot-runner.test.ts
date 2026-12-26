@@ -5,8 +5,9 @@ import { io as Client, type Socket as ClientSocket } from 'socket.io-client';
 import { broadcastPerPlayerState, type IOServer } from '../broadcaster';
 import { registerSocketHandlers } from '../socketHandlers';
 import { deleteRoom, getRoom } from '../rooms';
-import { GAMES, stateForClient } from '../gameService';
-import { setBotDelayProvider, resetBotDelayProvider, cancelAllBotTurns } from '../bots/botRunner';
+import { GAMES, stateForClient, computeNextTurnId, getTurnTimerMeta, evictDisconnectedPlayers } from '../gameService';
+import { setBotDelayProvider, resetBotDelayProvider, cancelAllBotTurns, fallbackActionFor, scheduleBotTurnIfNeeded } from '../bots/botRunner';
+import type { GameInstance } from '../games/base';
 import type { RoomAck, SyncAck, SeaBattlePlayerView, SnakesLaddersState, MinesweeperView, HangmanView } from '../../../shared/types';
 
 let httpServer: ReturnType<typeof createServer>;
@@ -273,7 +274,7 @@ describe('BotRunner & Socket bot integration', () => {
   });
 
   it('pauses bot turn while sole human is disconnected and resumes after mid-game reconnect', async () => {
-    setBotDelayProvider(() => 80);
+    setBotDelayProvider(() => 200);
     try {
       const host = connect();
       await waitForConnect(host);
@@ -293,7 +294,7 @@ describe('BotRunner & Socket bot integration', () => {
       host.emit('game:start');
       await waitForCondition(() => GAMES.has(room.id));
 
-      // Human rolls -> bot turn scheduled with 80ms delay -> human disconnects immediately into grace window
+      // Human rolls -> bot turn scheduled with 200ms delay -> human disconnects immediately into grace window
       host.emit('game:action', { type: 'roll' });
       await waitForCondition(() => {
         const s = GAMES.get(room.id)?.state as SnakesLaddersState | undefined;
@@ -303,7 +304,7 @@ describe('BotRunner & Socket bot integration', () => {
       await waitForCondition(() => getRoom(room.id)?.players.some((p) => !p.isBot && p.disconnected) === true);
 
       // Wait past bot delay: bot must NOT move while zero connected humans remain
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 280));
       const pausedState = GAMES.get(room.id)!.state as SnakesLaddersState;
       expect(pausedState.players[1]!.position).toBe(0);
       expect(pausedState.currentTurn).toBe(1);
@@ -366,5 +367,84 @@ describe('BotRunner & Socket bot integration', () => {
 
     expect(emittedTargets).toContain(host.id);
     expect(emittedTargets).not.toContain(bot.id);
+  });
+
+  it('selects appropriate fallback actions per game type and phase', () => {
+    const mk = (gameType: GameInstance['gameType'], state: unknown): GameInstance => ({
+      roomId: 'r1',
+      gameType,
+      state,
+      playerOrder: ['h1', 'b1'],
+      lastActionAt: Date.now(),
+    });
+
+    expect(fallbackActionFor(mk('sea-battle', { phase: 'setup' }))).toEqual({ type: 'autoPlace' });
+    expect(fallbackActionFor(mk('sea-battle', { phase: 'playing' }))).toEqual({ type: 'pass' });
+    expect(fallbackActionFor(mk('sea-battle', { phase: 'finished' }))).toBeNull();
+    expect(fallbackActionFor(mk('snakes-ladders', { phase: 'rolling' }))).toEqual({ type: 'roll' });
+    expect(fallbackActionFor(mk('minesweeper', { phase: 'playing' }))).toEqual({ type: 'pass' });
+    expect(fallbackActionFor(mk('minesweeper', { phase: 'config' }))).toBeNull();
+    expect(fallbackActionFor(mk('hangman', { phase: 'playing' }))).toBeNull();
+  });
+
+  it('does not overwrite instance.state on error-only action results and recovers via fallback', async () => {
+    const host = connect();
+    await waitForConnect(host);
+    const created = await emitAck<RoomAck>(host, 'room:create', {
+      name: 'Fallback Guard',
+      nickname: 'Menza',
+      color: '#FF6B6B',
+      emoji: '🦊',
+    });
+    const roomId = created.room!.id;
+    createdRoomIds.push(roomId);
+
+    await emitAck(host, 'bot:add');
+    host.emit('game:select', { gameType: 'snakes-ladders' });
+    await waitForCondition(() => getRoom(roomId)?.gameType === 'snakes-ladders');
+    host.emit('game:start');
+    await waitForCondition(() => GAMES.has(roomId));
+
+    const inst = GAMES.get(roomId)!;
+    const originalState = inst.state as SnakesLaddersState;
+    originalState.currentTurn = 1; // bot's turn
+
+    const poisonedState = { ...originalState, currentTurn: 99 };
+    const seenStates: unknown[] = [];
+    const seenActions: string[] = [];
+    let callCount = 0;
+
+    const fakeEngine = {
+      gameType: 'snakes-ladders' as const,
+      createInitialState: () => originalState,
+      removePlayer: () => ({ playerOrder: inst.playerOrder, gameOver: false }),
+      handleAction: (state: unknown, _playerId: string, action: { type: string }) => {
+        seenStates.push(state);
+        seenActions.push(action.type);
+        callCount += 1;
+        if (callCount === 1) {
+          // Primary action returns error-only with a poisoned newState
+          return { newState: poisonedState, events: [{ type: 'error' as const, data: { message: 'bad' } }] };
+        }
+        // Fallback roll succeeds and advances turn back to human
+        const recovered = { ...(state as SnakesLaddersState), currentTurn: 0 };
+        return { newState: recovered, events: [{ type: 'turnChange' as const, data: { nextPlayerId: host.id } }] };
+      },
+    };
+
+    scheduleBotTurnIfNeeded(io, roomId, {
+      games: GAMES,
+      engines: { 'snakes-ladders': fakeEngine },
+      stateForClient,
+      computeNextTurnId,
+      getTurnTimerMeta,
+      evictDisconnectedPlayers,
+    });
+
+    await waitForCondition(() => callCount >= 2);
+    expect(seenActions).toEqual(['roll', 'roll']);
+    // Second call (fallback) must receive originalState, NEVER poisonedState
+    expect(seenStates[1]).toBe(originalState);
+    expect((inst.state as SnakesLaddersState).currentTurn).toBe(0);
   });
 });

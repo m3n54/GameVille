@@ -92,6 +92,20 @@ export function scheduleBotTurnIfNeeded(io: IOServer, roomId: string, deps: BotR
   BOT_TIMERS.set(roomId, timer);
 }
 
+export function fallbackActionFor(instance: GameInstance): { type: string; payload?: unknown } | null {
+  const phase = (instance.state as { phase?: string }).phase;
+  if (instance.gameType === 'sea-battle' && phase === 'setup') {
+    return { type: 'autoPlace' };
+  }
+  if (instance.gameType === 'snakes-ladders') {
+    return { type: 'roll' };
+  }
+  if ((instance.gameType === 'minesweeper' || instance.gameType === 'sea-battle') && phase === 'playing') {
+    return { type: 'pass' };
+  }
+  return null;
+}
+
 function executeBotStep(io: IOServer, roomId: string, deps: BotRunnerDeps): void {
   const room = getRoom(roomId);
   const instance = deps.games.get(roomId);
@@ -114,7 +128,9 @@ function executeBotStep(io: IOServer, roomId: string, deps: BotRunnerDeps): void
 
   const runAction = (act: { type: string; payload?: unknown }) => {
     const res = engine.handleAction(instance.state, target.botId, act);
-    instance.state = res.newState;
+    if (res.events.some((e) => e.type !== 'error')) {
+      instance.state = res.newState;
+    }
     return res;
   };
 
@@ -129,15 +145,12 @@ function executeBotStep(io: IOServer, roomId: string, deps: BotRunnerDeps): void
 
   const failed = !result || result.events.every((e) => e.type === 'error');
   if (failed) {
-    const phase = (instance.state as { phase?: string }).phase;
-    const canPassFallback =
-      (instance.gameType === 'minesweeper' || instance.gameType === 'sea-battle') &&
-      phase === 'playing';
-    if (canPassFallback) {
+    const fallback = fallbackActionFor(instance);
+    if (fallback) {
       try {
-        result = runAction({ type: 'pass' });
+        result = runAction(fallback);
       } catch (err) {
-        console.error(`[Bot:${instance.gameType}] fallback pass error:`, err);
+        console.error(`[Bot:${instance.gameType}] fallback ${fallback.type} error:`, err);
         return;
       }
     } else {
