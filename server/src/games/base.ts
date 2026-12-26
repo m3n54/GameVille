@@ -67,6 +67,7 @@ export type GameEventType =
   | 'flagToggled'
   | 'diceResult'
   | 'shipsPlaced'
+  | 'jkUpdate'
   | 'turnChange'
   | 'gameOver'
   | 'gameStart'
