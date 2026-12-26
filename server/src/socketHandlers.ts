@@ -3,6 +3,9 @@ import {
   GAMES,
   engines,
   stateForClient,
+  stateForSpectator,
+  isPerPlayerGame,
+  endRoomSpectators,
   processPlayerExit,
   allowEvent,
   findGameForSocket,
@@ -15,7 +18,7 @@ import {
 } from './gameService';
 import { cancelBotTurn } from './bots/botRunner';
 import {
-  broadcastPerPlayerState,
+  broadcastGameState,
   dispatchEngineEvents,
   type IOServer,
   type GameSocket,
@@ -25,6 +28,8 @@ import {
   joinRoom,
   toggleReady,
   setGameType,
+  setRoomVisibility,
+  listPublicRooms,
   canStartGame,
   setRoomState,
   getRoom,
@@ -41,6 +46,13 @@ import {
   addBotToRoom,
   removeBotFromRoom,
 } from './rooms';
+import {
+  addSpectator,
+  removeSpectator,
+  getSpectatorCount,
+  getSpectatedRoom,
+  spectatorChannel,
+} from './spectators';
 import type { GameType, Room } from './types';
 
 type IO = IOServer;
@@ -88,8 +100,133 @@ function allowSocketAndIp(socket: GameSocket, bucket: string, maxPerSocket: numb
 }
 
 export function registerSocketHandlers(io: IO): void {
+  let lastPublicRoomsJson = JSON.stringify(listPublicRooms(getSpectatorCount));
+
+  const broadcastPublicRooms = (): void => {
+    const summaries = listPublicRooms(getSpectatorCount);
+    const json = JSON.stringify(summaries);
+    if (json === lastPublicRoomsJson) return;
+    lastPublicRoomsJson = json;
+    io.to('lobby:watchers').emit('lobby:rooms', summaries);
+  };
+
+  const leaveSpectatingIfAny = (sock: GameSocket): void => {
+    const removed = removeSpectator(sock.id);
+    if (!removed) return;
+    sock.leave(spectatorChannel(removed.roomId));
+    io.to(removed.roomId).to(spectatorChannel(removed.roomId)).emit('spectator:count', removed.count);
+    broadcastPublicRooms();
+  };
+
   io.on('connection', (socket) => {
     console.log(`[+] Player connected: ${socket.id}`);
+
+    // === PUBLIC LOBBY & SPECTATOR EVENTS ===
+
+    socket.on('lobby:watch', safeHandler('lobby:watch', socket, () => {
+      socket.join('lobby:watchers');
+      socket.emit('lobby:rooms', listPublicRooms(getSpectatorCount));
+    }));
+
+    socket.on('lobby:unwatch', safeHandler('lobby:unwatch', socket, () => {
+      socket.leave('lobby:watchers');
+    }));
+
+    socket.on('room:setVisibility', safeHandler('room:setVisibility', socket, (data, callback?: (ack: { ok: boolean; error?: string }) => void) => {
+      const reply = (ack: { ok: boolean; error?: string }) => {
+        if (typeof callback === 'function') callback(ack);
+        else if (!ack.ok && ack.error) socket.emit('room:error', { message: ack.error });
+      };
+      if (!allowEvent(`visibility:${socket.id}`, 10, 10_000)) {
+        reply({ ok: false, error: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
+      if (!data || typeof data !== 'object' || typeof data.isPublic !== 'boolean') {
+        reply({ ok: false, error: 'Data tidak valid' });
+        return;
+      }
+      const res = setRoomVisibility(socket.id, data.isPublic);
+      if (!res.ok) {
+        reply({ ok: false, error: res.error });
+        return;
+      }
+      if (!data.isPublic) {
+        endRoomSpectators(io, res.room.id, 'Ruang dijadikan privat oleh host');
+      }
+      io.to(res.room.id).emit('room:state', res.room);
+      broadcastPublicRooms();
+      reply({ ok: true });
+    }));
+
+    socket.on('room:spectate', safeHandler('room:spectate', socket, (data, callback) => {
+      if (typeof callback !== 'function') return;
+      if (!allowSocketAndIp(socket, 'spectate', 15, 60, 60_000)) {
+        callback({ ok: false, error: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
+      if (!data || typeof data !== 'object' || typeof data.pin !== 'string') {
+        callback({ ok: false, error: 'Kode ruang tidak valid' });
+        return;
+      }
+      if (findByPlayer(socket.id)) {
+        callback({ ok: false, error: 'Keluar dari ruang aktif terlebih dahulu sebelum menonton' });
+        return;
+      }
+      const room = findRoomByPin(data.pin.trim());
+      if (!room) {
+        callback({ ok: false, error: 'Ruang tidak ditemukan' });
+        return;
+      }
+      if (!room.isPublic) {
+        callback({ ok: false, error: 'Ruang ini bersifat privat' });
+        return;
+      }
+      if (room.state === 'waiting') {
+        callback({ ok: false, error: 'Permainan belum dimulai' });
+        return;
+      }
+
+      const prevRoomId = getSpectatedRoom(socket.id);
+      const added = addSpectator(room.id, socket.id);
+      if (!added.ok) {
+        callback({ ok: false, error: added.error });
+        return;
+      }
+      if (prevRoomId && prevRoomId !== room.id) {
+        socket.leave(spectatorChannel(prevRoomId));
+        io.to(prevRoomId).to(spectatorChannel(prevRoomId)).emit('spectator:count', getSpectatorCount(prevRoomId));
+      }
+
+      socket.join(spectatorChannel(room.id));
+      io.to(room.id).to(spectatorChannel(room.id)).emit('spectator:count', added.count);
+      broadcastPublicRooms();
+
+      let gameSnapshot: unknown = null;
+      let turnPlayerId: string | undefined;
+      let timerMeta: ReturnType<typeof getTurnTimerMeta> = null;
+      const instance = GAMES.get(room.id);
+      const engine = engines[room.gameType ?? ''];
+      if (instance && engine && (room.state === 'playing' || room.state === 'finished')) {
+        gameSnapshot = stateForSpectator(instance.gameType, instance.state);
+        turnPlayerId = computeNextTurnId(instance) ?? undefined;
+        timerMeta = getTurnTimerMeta(instance);
+      }
+
+      callback({
+        ok: true,
+        room,
+        gameState: gameSnapshot,
+        turnPlayerId,
+        turnRemainingMs: timerMeta?.turnRemainingMs ?? null,
+        turnDurationMs: timerMeta?.turnDurationMs,
+        spectatorCount: added.count,
+      });
+    }));
+
+    socket.on('room:leaveSpectate', safeHandler('room:leaveSpectate', socket, (callback?: (ack: { ok: boolean }) => void) => {
+      leaveSpectatingIfAny(socket);
+      if (typeof callback === 'function') callback({ ok: true });
+    }));
 
     // === ROOM EVENTS ===
 
@@ -132,10 +269,12 @@ export function registerSocketHandlers(io: IO): void {
       }
       const cleanNickname = data.nickname.trim();
       const seatToken = issueSeatToken(room.id, cleanNickname);
+      leaveSpectatingIfAny(socket);
       socket.join(room.id);
       socket.data.nickname = cleanNickname;
       socket.data.exited = false;
       ack({ ok: true, room, seatToken });
+      broadcastPublicRooms();
       console.log(`[Room] Created: ${room.pin} by ${cleanNickname}`);
     }));
 
@@ -178,12 +317,14 @@ export function registerSocketHandlers(io: IO): void {
       const room = result.room;
       const cleanNickname = data.nickname.trim();
       const seatToken = issueSeatToken(room.id, cleanNickname);
+      leaveSpectatingIfAny(socket);
       socket.join(room.id);
       socket.data.nickname = cleanNickname;
       socket.data.exited = false;
       ack({ ok: true, room, seatToken });
       // Single source of truth for membership: everyone gets the fresh list.
       io.to(room.id).emit('player:update', room.players);
+      broadcastPublicRooms();
       console.log(`[Room] Joined: ${data.pin} by ${cleanNickname}`);
     }));
 
@@ -194,8 +335,10 @@ export function registerSocketHandlers(io: IO): void {
       cancelBotTurn(room.id);
       GAMES.delete(room.id);
       if (reset) {
+        endRoomSpectators(io, room.id, 'Permainan kembali ke lobby');
         io.to(room.id).emit('player:update', reset.players);
         io.to(room.id).emit('room:state', reset);
+        broadcastPublicRooms();
       }
     }));
 
@@ -213,6 +356,7 @@ export function registerSocketHandlers(io: IO): void {
       if (claimExit(socket)) processPlayerExit(io, socket.id, { immediate: true });
       if (room) socket.leave(room.id);
       socket.data.nickname = undefined;
+      broadcastPublicRooms();
       if (typeof callback === 'function') callback({ ok: true });
     }));
 
@@ -268,7 +412,10 @@ export function registerSocketHandlers(io: IO): void {
       // another player cannot hijack a disconnected seat using public nicknames.
       if ((!memberRoom || memberRoom.pin !== data.pin) && data.pin && nickname && seatToken) {
         const restored = restoreMidGameSeat(io, socket, data.pin, nickname, seatToken);
-        if (restored) memberRoom = restored;
+        if (restored) {
+          memberRoom = restored;
+          broadcastPublicRooms();
+        }
       }
       if (!memberRoom || memberRoom.pin !== data.pin) {
         callback({ ok: false, error: 'Kamu bukan anggota ruang ini' });
@@ -323,6 +470,7 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
       io.to(res.room.id).emit('player:update', res.room.players);
+      broadcastPublicRooms();
       reply({ ok: true });
     }));
 
@@ -345,6 +493,7 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
       io.to(res.room.id).emit('player:update', res.room.players);
+      broadcastPublicRooms();
       reply({ ok: true });
     }));
 
@@ -376,16 +525,24 @@ export function registerSocketHandlers(io: IO): void {
       // at a dead Mulai button. Each path now sends a specific error so the
       // GameErrorBanner can show what was wrong.
       if (!canStartGame(roomData.id)) {
+        if (roomData.state === 'waiting') {
+          endRoomSpectators(io, roomData.id, 'Permainan kembali ke lobby');
+          broadcastPublicRooms();
+        }
         socket.emit('room:error', { message: 'Belum bisa mulai: minimal 2 pemain dan semua siap' });
         return;
       }
       const startError = validateGameStartRequirements(roomData);
       if (startError) {
+        if (roomData.state === 'waiting') {
+          endRoomSpectators(io, roomData.id, 'Permainan kembali ke lobby');
+          broadcastPublicRooms();
+        }
         socket.emit('room:error', { message: startError });
         return;
       }
 
-      launchGame(io, roomData);
+      launchGame(io, roomData, broadcastPublicRooms);
     }));
 
     // WS-E: 1-click rematch from finished game
@@ -423,10 +580,10 @@ export function registerSocketHandlers(io: IO): void {
       for (const p of roomData.players) {
         p.isReady = true;
       }
-      io.to(roomData.id).emit('player:update', roomData.players);
+      io.to(roomData.id).to(spectatorChannel(roomData.id)).emit('player:update', roomData.players);
 
       GAMES.delete(roomData.id);
-      launchGame(io, roomData);
+      launchGame(io, roomData, broadcastPublicRooms);
     }));
 
     socket.on('game:action', safeHandler('game:action', socket, (data) => {
@@ -487,11 +644,14 @@ export function registerSocketHandlers(io: IO): void {
       try {
         dispatchEngineEvents(io, instance, result.events, {
           projectState: stateForClient,
+          projectSpectatorState: stateForSpectator,
+          isPerPlayer: isPerPlayerGame(instance.gameType),
           games: GAMES,
           actingSocket: socket,
           onAfterGameOver: (id) => {
             cancelBotTurn(id);
             evictDisconnectedPlayers(io, id);
+            broadcastPublicRooms();
           },
           getTimerMeta: (inst) => getTurnTimerMeta(inst),
         });
@@ -512,7 +672,11 @@ export function registerSocketHandlers(io: IO): void {
       }
       const room = setGameType(socket.id, data.gameType);
       if (room) {
+        if (room.state === 'waiting') {
+          endRoomSpectators(io, room.id, 'Permainan kembali ke lobby');
+        }
         io.to(room.id).emit('room:state', room);
+        broadcastPublicRooms();
       } else {
         // SV-H6: setGameType refused (not host, not in waiting state, or game
         // type invalid). Tell the client — the lobby selector is otherwise
@@ -536,16 +700,19 @@ export function registerSocketHandlers(io: IO): void {
     }));
 
     socket.on('reaction:send', safeHandler('reaction:send', socket, (data) => {
-      const room = findRoomOfSocket(socket.id);
-      if (!room) return;
+      const playerRoomId = findRoomOfSocket(socket.id);
+      const spectatedRoomId = playerRoomId ? undefined : getSpectatedRoom(socket.id);
+      const roomId = playerRoomId ?? spectatedRoomId;
+      if (!roomId) return;
       // S1 (audit M-2): reactions used to be the one broadcast without a rate
       // limit — a single socket could flood the whole room with emoji.
       if (!allowEvent(`react:${socket.id}`, 10, 10_000)) return;
       const emoji = typeof data?.emoji === 'string' ? data.emoji.slice(0, 8) : '';
       if (!emoji) return;
-      socket.to(room).emit('reaction:received', {
+      const nickname = playerRoomId ? nicknameOf(roomId, socket.id) : '👁️ Penonton';
+      socket.to(roomId).to(spectatorChannel(roomId)).emit('reaction:received', {
         playerId: socket.id,
-        nickname: nicknameOf(room, socket.id),
+        nickname,
         emoji,
       });
     }));
@@ -556,6 +723,8 @@ export function registerSocketHandlers(io: IO): void {
       // (gameService.processPlayerExit) so a blip/refresh can reclaim the
       // seat; waiting/finished rooms exit immediately as before.
       if (claimExit(socket)) processPlayerExit(io, socket.id);
+      leaveSpectatingIfAny(socket);
+      broadcastPublicRooms();
       // SV-H3: free per-socket rate-limiter entries eagerly rather than waiting
       // for the 60s sweep. A 10k-socket burst would otherwise hold 10k Map
       // entries until the next sweep tick.
@@ -619,12 +788,13 @@ function restoreMidGameSeat(
 
   socket.data.nickname = nickname;
   socket.data.exited = false;
-  io.to(room.id).emit('player:update', room.players);
+  const audience = io.to(room.id).to(spectatorChannel(room.id));
+  audience.emit('player:update', room.players);
   if (instance) {
     const currentTurnId = computeNextTurnId(instance);
     if (currentTurnId) {
       const timerMeta = getTurnTimerMeta(instance);
-      io.to(room.id).emit('game:action', {
+      audience.emit('game:action', {
         type: 'turn',
         nextPlayerId: currentTurnId,
         ...(timerMeta ?? {}),
@@ -648,7 +818,7 @@ function validateGameStartRequirements(roomData: Room): string | null {
 }
 
 // WS-E: launch a fresh game instance for game:start and game:rematch
-function launchGame(io: IO, roomData: Room): void {
+function launchGame(io: IO, roomData: Room, onLaunched?: () => void): void {
   const engine = engines[roomData.gameType!];
   if (!engine) return;
 
@@ -659,24 +829,25 @@ function launchGame(io: IO, roomData: Room): void {
   GAMES.set(roomData.id, instance);
   setRoomState(roomData.id, 'playing');
 
-  // Notify all players
-  io.to(roomData.id).emit('game:started', roomData.gameType!);
-  if (roomData.gameType === 'sea-battle') {
-    broadcastPerPlayerState(io, instance, stateForClient);
-  } else {
-    io.to(roomData.id).emit('game:state', stateForClient(instance.gameType, instance.state));
-  }
+  // Notify all players and spectators
+  const audience = io.to(roomData.id).to(spectatorChannel(roomData.id));
+  audience.emit('game:started', roomData.gameType!);
+  broadcastGameState(io, instance, stateForClient, {
+    isPerPlayer: isPerPlayerGame(instance.gameType),
+    projectSpectatorState: stateForSpectator,
+  });
 
   // Notify whose turn it is
   const currentPlayerId = computeNextTurnId(instance);
   if (currentPlayerId) {
-    io.to(roomData.id).emit('game:action', {
+    audience.emit('game:action', {
       type: 'turn',
       nextPlayerId: currentPlayerId,
       ...(getTurnTimerMeta(instance) ?? {}),
     });
   }
   triggerBotTurn(io, roomData.id);
+  onLaunched?.();
 }
 
 function findRoomOfSocket(socketId: string): string | null {

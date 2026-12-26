@@ -15,6 +15,9 @@ export function addSpectator(
   if (existing === roomId) {
     return { ok: true, count: getSpectatorCount(roomId) };
   }
+  if ((SPECTATORS_BY_ROOM.get(roomId)?.size ?? 0) >= MAX_SPECTATORS_PER_ROOM) {
+    return { ok: false, error: `Penonton sudah penuh (maksimal ${MAX_SPECTATORS_PER_ROOM})` };
+  }
   if (existing) {
     removeSpectator(socketId);
   }
@@ -22,9 +25,6 @@ export function addSpectator(
   if (!set) {
     set = new Set();
     SPECTATORS_BY_ROOM.set(roomId, set);
-  }
-  if (set.size >= MAX_SPECTATORS_PER_ROOM) {
-    return { ok: false, error: `Penonton sudah penuh (maksimal ${MAX_SPECTATORS_PER_ROOM})` };
   }
   set.add(socketId);
   SOCKET_TO_SPECTATE.set(socketId, roomId);

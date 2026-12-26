@@ -149,6 +149,7 @@ describe('Generalized per-player & spectator anti-cheat projections', () => {
     expect(getSpectatorCount(roomId)).toBe(0);
     expect(emitted).toEqual([
       { target: spectatorChannel(roomId), event: 'spectate:ended', payload: { reason: 'Ruang telah ditutup' } },
+      { target: roomId, event: 'spectator:count', payload: 0 },
     ]);
     expect(left).toEqual([
       { sid: 'spec-1', channel: spectatorChannel(roomId) },

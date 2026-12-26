@@ -57,7 +57,7 @@ export function evictDisconnectedPlayers(io: IO, roomId: string): void {
     leaveRoom(ghostId);
   }
   const updated = getRoom(roomId);
-  io.to(roomId).emit('player:update', updated?.players ?? []);
+  io.to(roomId).to(spectatorChannel(roomId)).emit('player:update', updated?.players ?? []);
 }
 
 // === Anti-cheat projection ==================================================
@@ -91,6 +91,7 @@ export function endRoomSpectators(io: IO, roomId: string, reason: string): void 
   const socketIds = clearRoomSpectators(roomId);
   if (socketIds.length === 0) return;
   io.to(channel).emit('spectate:ended', { reason });
+  io.to(roomId).emit('spectator:count', 0);
   for (const sid of socketIds) {
     io.sockets?.sockets?.get(sid)?.leave(channel);
   }
@@ -150,7 +151,7 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
       if (!room.players.some((p) => !p.isBot && !p.disconnected)) {
         cancelBotTurn(room.id);
       }
-      io.to(room.id).emit('player:update', room.players);
+      io.to(room.id).to(spectatorChannel(room.id)).emit('player:update', room.players);
       return;
     }
   }
@@ -166,7 +167,7 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
 
   // Membership change → always broadcast the fresh player list (single source
   // of truth; replaces the orphan player:left / conditional player:update).
-  io.to(result.roomId).emit('player:update', room?.players ?? []);
+  io.to(result.roomId).to(spectatorChannel(result.roomId)).emit('player:update', room?.players ?? []);
 
   // Room is gone (last leaver) → its game instance must go too (H1).
   if (!room) {

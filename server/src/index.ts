@@ -5,6 +5,8 @@ import cors from 'cors';
 import type { ClientToServerEvents, ServerToClientEvents, SocketData } from './types';
 import { registerSocketHandlers } from './socketHandlers';
 import { startRoomSweeper, startExitSweeper, startTimeoutSweeper, stopAllSweepers } from './gameService';
+import { listPublicRooms, listRooms } from './rooms';
+import { getSpectatorCount } from './spectators';
 
 // === CORS (deploy F4) =======================================================
 // Comma-separated origin list. Entries of the form `https://*.domain.tld` are
@@ -57,10 +59,14 @@ const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string,
 });
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok' });
+  res.json({ status: 'ok', rooms: listRooms().length });
 });
 
-startRoomSweeper();
+app.get('/api/rooms/public', (_req, res) => {
+  res.json(listPublicRooms(getSpectatorCount));
+});
+
+startRoomSweeper(io);
 // R1 (audit H-3): forfeit mid-game grace exits once GRACE_MS passes — the
 // sweeper needs io because expiry replays the full immediate exit path
 // (broadcasts included).

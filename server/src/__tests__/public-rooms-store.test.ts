@@ -101,4 +101,23 @@ describe('Spectator store', () => {
     expect(cleared).toHaveLength(MAX_SPECTATORS_PER_ROOM - 1);
     expect(getSpectatorCount(roomId)).toBe(0);
   });
+
+  it('does not evict a spectator from their current room when switching to a full target room fails', () => {
+    const currentRoom = 'room-spec-current';
+    const fullRoom = 'room-spec-full';
+
+    expect(addSpectator(currentRoom, 'spec-mover')).toEqual({ ok: true, count: 1 });
+    for (let i = 0; i < MAX_SPECTATORS_PER_ROOM; i++) {
+      expect(addSpectator(fullRoom, `full-${i}`).ok).toBe(true);
+    }
+
+    const rejected = addSpectator(fullRoom, 'spec-mover');
+    expect(rejected.ok).toBe(false);
+    expect(getSpectatedRoom('spec-mover')).toBe(currentRoom);
+    expect(getSpectatorCount(currentRoom)).toBe(1);
+    expect(getSpectatorCount(fullRoom)).toBe(MAX_SPECTATORS_PER_ROOM);
+
+    clearRoomSpectators(currentRoom);
+    clearRoomSpectators(fullRoom);
+  });
 });
