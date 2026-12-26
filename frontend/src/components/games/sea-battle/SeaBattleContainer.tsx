@@ -15,6 +15,7 @@ interface Props {
   // reconnects, unlike socket.id which changes on every reconnect.
   myId?: string | null;
   players?: Player[];
+  isSpectator?: boolean;
 }
 
 // SB-1: the player's fleet specification — the server rebuilds type/hits
@@ -41,11 +42,17 @@ export default function SeaBattleContainer({
   state: initial,
   myId: myIdProp,
   players = [],
+  isSpectator = false,
 }: Props) {
   const [gameState, setGameState] = useState<SeaBattlePlayerView | null>(initial);
   const [message, setMessage] = useState('');
   const [shotFeedback, setShotFeedback] = useState('');
-  const [lastShot, setLastShot] = useState<{ row: number; col: number; byMe: boolean } | null>(null);
+  const [lastShot, setLastShot] = useState<{
+    row: number;
+    col: number;
+    byMe: boolean;
+    targetBoard?: 'p1' | 'p2';
+  } | null>(null);
   // SB-1: draft ships live locally until Konfirmasi sends a single placeShips
   // action. The engine only accepts a complete valid fleet from an empty slot.
   const [draftShips, setDraftShips] = useState<DraftShip[]>([]);
@@ -55,14 +62,18 @@ export default function SeaBattleContainer({
   // H6: tracked timers so unmount clears them (no setState-on-unmount warnings).
   const timersRef = useRef<Set<number>>(new Set());
   const playersRef = useRef<Player[]>(players);
+  const player1IdRef = useRef<string | null>(initial?.player1Id ?? null);
   useEffect(() => {
     playersRef.current = players;
   }, [players]);
+  useEffect(() => {
+    player1IdRef.current = gameState?.player1Id ?? null;
+  }, [gameState?.player1Id]);
   // L-5: prefer the stable prop; the socket.id fallback keeps the container
   // usable standalone (only valid until the first reconnect swaps the id).
   // socket.id is `string | undefined` in socket.io-client 4.8 — normalize to
   // null so identity keeps a single `string | null` shape across containers.
-  const myId = myIdProp ?? socket.id ?? null;
+  const myId = isSpectator ? null : (myIdProp ?? socket.id ?? null);
 
   // H6: clear all pending timers on unmount.
   useEffect(() => {
@@ -73,7 +84,7 @@ export default function SeaBattleContainer({
     };
   }, []);
 
-  // Sync per-player view
+  // Sync per-player or spectator view
   useEffect(() => {
     if (!socket) return;
 
@@ -113,14 +124,28 @@ export default function SeaBattleContainer({
       };
 
       if (action.type === 'fireResult' && typeof action.row === 'number' && typeof action.col === 'number') {
-        const byMe = action.playerId === myId;
-        setLastShot({ row: action.row, col: action.col, byMe });
-        if (action.sunkShip) {
-          setShotFeedback(byMe ? `🔥 Kapal ${action.sunkShip} lawan tenggelam!` : `💥 Kapal ${action.sunkShip}-mu tenggelam!`);
-        } else if (action.hit) {
-          setShotFeedback(byMe ? '🔥 Tembakan kena!' : '💥 Kapalmu kena tembak!');
+        if (isSpectator) {
+          const shooterPlayer = playersRef.current.find((p) => p.id === action.playerId);
+          const shooter = formatPlayerLabel(shooterPlayer, 'Pemain');
+          const targetBoard: 'p1' | 'p2' = action.playerId === player1IdRef.current ? 'p2' : 'p1';
+          setLastShot({ row: action.row, col: action.col, byMe: false, targetBoard });
+          if (action.sunkShip) {
+            setShotFeedback(`🔥 ${shooter} menenggelamkan kapal ${action.sunkShip}!`);
+          } else if (action.hit) {
+            setShotFeedback(`🔥 ${shooter} mengenai kapal!`);
+          } else {
+            setShotFeedback(`💨 Tembakan ${shooter} meleset!`);
+          }
         } else {
-          setShotFeedback(byMe ? '💨 Meleset!' : '💨 Tembakan lawan meleset!');
+          const byMe = action.playerId === myId;
+          setLastShot({ row: action.row, col: action.col, byMe });
+          if (action.sunkShip) {
+            setShotFeedback(byMe ? `🔥 Kapal ${action.sunkShip} lawan tenggelam!` : `💥 Kapal ${action.sunkShip}-mu tenggelam!`);
+          } else if (action.hit) {
+            setShotFeedback(byMe ? '🔥 Tembakan kena!' : '💥 Kapalmu kena tembak!');
+          } else {
+            setShotFeedback(byMe ? '💨 Meleset!' : '💨 Tembakan lawan meleset!');
+          }
         }
         const id = window.setTimeout(() => {
           setLastShot(null);
@@ -131,11 +156,15 @@ export default function SeaBattleContainer({
       }
 
       if (action.type === 'turn') {
-        if (action.nextPlayerId === myId) {
+        if (!isSpectator && action.nextPlayerId === myId) {
           setMessage('Giliranmu! Pilih target 🎯');
         } else {
           const nextPlayer = playersRef.current.find((p) => p.id === action.nextPlayerId);
-          setMessage(`Menunggu giliran ${formatPlayerLabel(nextPlayer, 'lawan')}...`);
+          setMessage(
+            isSpectator
+              ? `Giliran ${formatPlayerLabel(nextPlayer, 'pemain')}...`
+              : `Menunggu giliran ${formatPlayerLabel(nextPlayer, 'lawan')}...`,
+          );
         }
       }
 
@@ -148,7 +177,10 @@ export default function SeaBattleContainer({
       // anti-cheat projection (myShips: [] for the player who hasn't
       // placed yet) leaves no signal that they still need to act.
       if (action.type === 'shipsPlaced') {
-        if (action.playerId === myId) {
+        if (isSpectator) {
+          const placer = playersRef.current.find((p) => p.id === action.playerId);
+          setMessage(`${formatPlayerLabel(placer, 'Pemain')} sudah menempatkan kapal 🚢`);
+        } else if (action.playerId === myId) {
           setMessage('Kapalmu sudah ditempatkan! Menunggu lawan...');
         } else {
           setMessage('Lawan sudah menempatkan kapal. Saatnya kamu! 🚢');
@@ -163,15 +195,16 @@ export default function SeaBattleContainer({
 
     socket.on('game:action', handleAction);
     return () => { socket.off('game:action', handleAction); };
-  }, [socket, myId]);
+  }, [socket, myId, isSpectator]);
 
   const autoPlace = useCallback(() => {
+    if (isSpectator) return;
     socket.emit('game:action', { type: 'autoPlace' });
     setDraftShips([]);
     setSelectedId(null);
     setSetupHint('');
     setMessage('Menempatkan kapal...');
-  }, [socket]);
+  }, [socket, isSpectator]);
 
   // SB-1: lightweight client mirror of the server buffer rule — reject early
   // on clicks that the engine would reject anyway (UX is instant, not ack).
@@ -190,6 +223,7 @@ export default function SeaBattleContainer({
   };
 
   const handleSetupClick = useCallback((row: number, col: number) => {
+    if (isSpectator) return;
     // Clicking a placed draft ship picks it back up.
     const hit = draftShips.find((d) => d.cells.some(([r, c]) => r === row && c === col));
     if (hit) {
@@ -228,16 +262,16 @@ export default function SeaBattleContainer({
     setSelectedId(nextOfSize ? nextOfSize.id : null);
     setSetupHint('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [socket, draftShips, selectedId, orientation]);
+  }, [socket, draftShips, selectedId, orientation, isSpectator]);
 
   const confirmPlacement = useCallback(() => {
-    if (draftShips.length !== 5) return;
+    if (isSpectator || draftShips.length !== 5) return;
     socket.emit('game:action', { type: 'placeShips', payload: { ships: draftShips.map(({ cells }) => ({ cells })) } });
     setDraftShips([]);
     setSelectedId(null);
     setSetupHint('');
     setMessage('Menempatkan kapal...');
-  }, [socket, draftShips]);
+  }, [socket, draftShips, isSpectator]);
 
   const resetDraft = useCallback(() => {
     setDraftShips([]);
@@ -245,13 +279,14 @@ export default function SeaBattleContainer({
   }, []);
 
   const fire = useCallback((row: number, col: number) => {
+    if (isSpectator) return;
     const grid = gameState?.enemyGrid;
     if (!gameState || gameState.phase !== 'playing') return;
     // Enemy grid cells are only 'H'/'M'/' ' — an unfired cell is ' '
     // ('S' never reaches us while playing).
     if (!grid || !grid[row] || grid[row][col] !== ' ') return;
     socket.emit('game:action', { type: 'fire', payload: { row, col } });
-  }, [socket, gameState]);
+  }, [socket, gameState, isSpectator]);
 
   if (!gameState) {
     return (
@@ -265,11 +300,18 @@ export default function SeaBattleContainer({
   const enemyGrid = gameState.enemyGrid ?? [];
   const myShips = gameState.myShips ?? [];
 
-  const isMyTurn = !!gameState.currentTurn && gameState.currentTurn === myId;
+  const isMyTurn = !isSpectator && !!gameState.currentTurn && gameState.currentTurn === myId;
   const isSetup = gameState.phase === 'setup';
   const isOver = gameState.phase === 'finished';
+
+  const p1 = players.find((p) => p.id === gameState.player1Id);
+  const p2 = players.find((p) => p.id === gameState.player2Id);
+  const p1Label = formatPlayerLabel(p1, 'Pemain 1');
+  const p2Label = formatPlayerLabel(p2, 'Pemain 2');
+
   const opponent = myId ? players.find((p) => p.id !== myId) : undefined;
   const opponentLabel = formatPlayerLabel(opponent, 'Lawan');
+  const winnerPlayer = gameState.winner ? players.find((p) => p.id === gameState.winner) : undefined;
   // Setup-turn indicator: highlights "your turn to place" when both
   // conditions hold — game is in setup, and the engine's currentTurn
   // points at us. Sea-battle keeps state.currentTurn = player1 throughout
@@ -282,10 +324,18 @@ export default function SeaBattleContainer({
   const enemyShipsPlaced = gameState.enemyShipsPlaced ?? 0;
   // SB-1 + P1-8: keep own board interactive throughout setup until confirmed
   // so players can still click their 5th placed ship to pick it up and move it.
-  const isDrafting = isSetup && !myShipsPlaced;
-  const previewGrid = isSetup && draftShips.length > 0
+  const isDrafting = !isSpectator && isSetup && !myShipsPlaced;
+  const previewGrid = !isSpectator && isSetup && draftShips.length > 0
     ? myGrid.map((row, r) => row.map((cell, c) => draftShips.some((d) => d.cells.some(([dr, dc]) => dr === r && dc === c)) ? 'S' : cell))
     : myGrid;
+
+  const statusBannerText = isOver
+    ? isSpectator
+      ? `🏆 ${formatPlayerLabel(winnerPlayer, 'Pemain')} Menang! Semua kapal lawan tenggelam!`
+      : gameState.winner === myId && gameState.winner !== null
+        ? '🎉 Kamu Menang! Semua kapal lawan tenggelam!'
+        : '😵 Kamu Kalah... Semua kapalmu tenggelam!'
+    : shotFeedback || message || 'Menunggu...';
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -298,16 +348,18 @@ export default function SeaBattleContainer({
           exit={{ opacity: 0 }}
           className="text-center text-lg font-bold text-cute-text"
         >
-          {isOver
-            ? gameState.winner === myId && gameState.winner !== null
-              ? '🎉 Kamu Menang! Semua kapal lawan tenggelam!'
-              : '😵 Kamu Kalah... Semua kapalmu tenggelam!'
-            : shotFeedback || message || 'Menunggu...'}
+          {statusBannerText}
         </motion.div>
       </AnimatePresence>
 
-      {/* Setup phase: tray + auto + confirm */}
-      {isSetup && (
+      {/* Setup phase: spectator waiting banner vs player placement controls */}
+      {isSetup && isSpectator && (
+        <div className="bg-blue-50 border border-secondary/40 rounded-cute px-4 py-3 text-center text-sm font-semibold text-cute-text">
+          ⏳ Kedua pemain sedang menempatkan kapal...
+        </div>
+      )}
+
+      {isSetup && !isSpectator && (
         <div className="text-center space-y-3">
           {!myShipsPlaced && (
             <>
@@ -370,42 +422,84 @@ export default function SeaBattleContainer({
 
       {/* Grids */}
       <div className="flex flex-col md:flex-row gap-8 justify-center">
-        {/* My grid — click-to-place while drafting (SB-1) */}
+        {/* Board 1: Player's own grid, or Player 1's fleet in spectator mode */}
         <div className="text-center">
-          <h3 className="font-bold text-cute-text mb-2">⭐ Papanmu</h3>
+          <h3 className="font-bold text-cute-text mb-2">
+            {isSpectator ? (
+              <>
+                ⚓ Armada {p1Label}
+                {p1?.disconnected && (
+                  <span className="ml-2 text-xs font-semibold text-amber-600">⚡ Reconnect...</span>
+                )}
+              </>
+            ) : (
+              '⭐ Papanmu'
+            )}
+          </h3>
           <Grid
             grid={previewGrid}
-            isOwn={true}
-            showShips={true}
-            onCellClick={isDrafting ? handleSetupClick : undefined}
-            lastShot={lastShot && !lastShot.byMe ? lastShot : null}
-            disabled={!isDrafting}
+            isOwn={!isSpectator}
+            showShips={isSpectator ? isOver : true}
+            onCellClick={isSpectator ? undefined : (isDrafting ? handleSetupClick : undefined)}
+            lastShot={
+              isSpectator
+                ? (lastShot?.targetBoard === 'p1' ? lastShot : null)
+                : (lastShot && !lastShot.byMe ? lastShot : null)
+            }
+            disabled={isSpectator ? true : !isDrafting}
           />
           <p className="text-xs text-cute-muted mt-1">
-            Kapal:{' '}
-            {myShips.map(s => s.type).join(', ') || (isDrafting ? `${draftShips.length}/5 ditaruh` : 'Belum ada')}
+            {isSpectator ? (
+              isOver ? 'Armada terungkap' : 'Posisi kapal tersembunyi'
+            ) : (
+              <>
+                Kapal:{' '}
+                {myShips.map(s => s.type).join(', ') || (isDrafting ? `${draftShips.length}/5 ditaruh` : 'Belum ada')}
+              </>
+            )}
           </p>
         </div>
 
-        {/* Enemy grid */}
+        {/* Board 2: Enemy grid, or Player 2's fleet in spectator mode */}
         <div className="text-center">
           <h3 className="font-bold text-cute-text mb-2">
-            🎯 {opponentLabel}
-            {opponent?.disconnected && (
-              <span className="ml-2 text-xs font-semibold text-amber-600">⚡ Reconnect...</span>
+            {isSpectator ? (
+              <>
+                ⚓ Armada {p2Label}
+                {p2?.disconnected && (
+                  <span className="ml-2 text-xs font-semibold text-amber-600">⚡ Reconnect...</span>
+                )}
+              </>
+            ) : (
+              <>
+                🎯 {opponentLabel}
+                {opponent?.disconnected && (
+                  <span className="ml-2 text-xs font-semibold text-amber-600">⚡ Reconnect...</span>
+                )}
+              </>
             )}
           </h3>
           <Grid
             grid={enemyGrid}
             isOwn={false}
-            showShips={false}
-            onCellClick={isMyTurn && !isSetup && !isOver ? fire : undefined}
-            lastShot={lastShot && lastShot.byMe ? lastShot : null}
-            disabled={!isMyTurn || isSetup || isOver}
+            showShips={isSpectator ? isOver : false}
+            onCellClick={isSpectator ? undefined : (isMyTurn && !isSetup && !isOver ? fire : undefined)}
+            lastShot={
+              isSpectator
+                ? (lastShot?.targetBoard === 'p2' ? lastShot : null)
+                : (lastShot && lastShot.byMe ? lastShot : null)
+            }
+            disabled={isSpectator ? true : (!isMyTurn || isSetup || isOver)}
           />
           <p className="text-xs text-cute-muted mt-1">
-            Kapal lawan tenggelam: {gameState.enemySunkShips ?? 0}/5
-            {isMyTurn && !isSetup && !isOver && ' · Klik grid untuk menembak!'}
+            {isSpectator ? (
+              <>Kapal {p2Label} tenggelam: {gameState.enemySunkShips ?? 0}/5</>
+            ) : (
+              <>
+                Kapal lawan tenggelam: {gameState.enemySunkShips ?? 0}/5
+                {isMyTurn && !isSetup && !isOver && ' · Klik grid untuk menembak!'}
+              </>
+            )}
           </p>
         </div>
       </div>

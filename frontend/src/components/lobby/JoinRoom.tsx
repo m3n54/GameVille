@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
 
@@ -22,6 +22,10 @@ export default function JoinRoom({ onJoin, error, submitting = false, initialPin
   const [nickname, setNickname] = useState('');
   const [color, setColor] = useState<string>(COLORS[0] ?? '#FF9BB5');
   const [emoji, setEmoji] = useState<string>(EMOJIS[0] ?? '🦊');
+
+  useEffect(() => {
+    if (initialPin) setPin(initialPin);
+  }, [initialPin]);
 
   return (
     <div className="space-y-4">
