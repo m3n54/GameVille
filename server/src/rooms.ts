@@ -1,6 +1,6 @@
 import { randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
-import { Room, Player, GameType } from './types';
+import { Room, Player, GameType, PublicRoomSummary } from './types';
 import { GAME_PLAYER_REQUIREMENTS } from './games/base';
 
 const ROOMS = new Map<string, Room>();
@@ -186,6 +186,7 @@ export function createRoom(data: { name: string; nickname: string; color: string
     players: [player],
     state: 'waiting',
     createdAt: Date.now(),
+    isPublic: false,
   };
 
   ROOMS.set(room.id, room);
@@ -203,7 +204,7 @@ export function joinRoom(pin: string, data: { nickname: string; color: string; e
   const room = findByPin(pin);
   if (!room) return { ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' };
   if (room.state !== 'waiting') return { ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' };
-  if (room.players.length >= 4) return { ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' };
+  if (room.players.length >= maxSlotsForRoom(room)) return { ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' };
   // C3: same socket trying to join twice (e.g. user has the room open in
   // two tabs) would otherwise push a second player record under the same id.
   // When one tab disconnects, processPlayerExit (formerly handlePlayerExit)
@@ -485,6 +486,48 @@ export function reattachPlayer(
 
 export function listRooms(): Room[] {
   return Array.from(ROOMS.values());
+}
+
+export type VisibilityResult = { ok: true; room: Room } | { ok: false; error: string };
+
+export function setRoomVisibility(hostSocketId: string, isPublic: boolean): VisibilityResult {
+  const room = findByPlayer(hostSocketId);
+  if (!room) return { ok: false, error: 'Kamu belum bergabung di ruang manapun' };
+  if (room.hostId !== hostSocketId) return { ok: false, error: 'Hanya host yang bisa mengubah visibilitas ruang' };
+  room.isPublic = isPublic;
+  return { ok: true, room };
+}
+
+export function listPublicRooms(getSpectatorCount: (roomId: string) => number): PublicRoomSummary[] {
+  const summaries: PublicRoomSummary[] = [];
+  for (const room of ROOMS.values()) {
+    if (!room.isPublic) continue;
+    if (!room.players.some((p) => !p.isBot && !p.disconnected)) continue;
+    const maxPlayers = maxSlotsForRoom(room);
+    const botCount = room.players.filter((p) => p.isBot).length;
+    const host = room.players.find((p) => p.id === room.hostId) ?? room.players.find((p) => !p.isBot);
+    summaries.push({
+      pin: room.pin,
+      name: room.name,
+      gameType: room.gameType,
+      hostNickname: host?.nickname ?? 'Host',
+      playerCount: room.players.length,
+      botCount,
+      maxPlayers,
+      spectatorCount: getSpectatorCount(room.id),
+      state: room.state,
+      joinable: room.state === 'waiting' && room.players.length < maxPlayers,
+      spectatable: room.state === 'playing' || room.state === 'finished',
+      createdAt: room.createdAt,
+    });
+  }
+  summaries.sort(
+    (a, b) =>
+      Number(b.joinable) - Number(a.joinable) ||
+      b.playerCount - a.playerCount ||
+      b.createdAt - a.createdAt,
+  );
+  return summaries;
 }
 
 export function deleteRoom(roomId: string): void {

@@ -26,6 +26,33 @@ export interface Room {
   players: Player[];
   state: 'waiting' | 'playing' | 'finished';
   createdAt: number;
+  isPublic?: boolean;
+}
+
+export interface PublicRoomSummary {
+  pin: string;
+  name: string;
+  gameType: GameType | null;
+  hostNickname: string;
+  playerCount: number;
+  botCount: number;
+  maxPlayers: number;
+  spectatorCount: number;
+  state: Room['state'];
+  joinable: boolean;
+  spectatable: boolean;
+  createdAt: number;
+}
+
+export interface SpectateAck {
+  ok: boolean;
+  room?: Room;
+  gameState?: unknown;
+  turnPlayerId?: string;
+  turnRemainingMs?: number | null;
+  turnDurationMs?: number;
+  spectatorCount?: number;
+  error?: string;
 }
 
 // === Socket Events ===
@@ -93,6 +120,9 @@ export interface ServerToClientEvents {
   'reaction:received': (data: { playerId: string; nickname: string; emoji: string }) => void;
   'room:error': (data: { message: string }) => void;
   'room:state': (room: Room) => void;
+  'lobby:rooms': (rooms: PublicRoomSummary[]) => void;
+  'spectator:count': (count: number) => void;
+  'spectate:ended': (data: { reason: string }) => void;
 }
 
 export interface ClientToServerEvents {
@@ -115,6 +145,11 @@ export interface ClientToServerEvents {
   'reaction:send': (data: { emoji: string }) => void;
   'bot:add': (callback?: (ack: { ok: boolean; error?: string }) => void) => void;
   'bot:remove': (data: { botId: string }, callback?: (ack: { ok: boolean; error?: string }) => void) => void;
+  'room:setVisibility': (data: { isPublic: boolean }, callback?: (ack: { ok: boolean; error?: string }) => void) => void;
+  'lobby:watch': () => void;
+  'lobby:unwatch': () => void;
+  'room:spectate': (data: { pin: string }, callback: (ack: SpectateAck) => void) => void;
+  'room:leaveSpectate': (callback?: (ack: { ok: boolean }) => void) => void;
 }
 
 // === Game States ===
