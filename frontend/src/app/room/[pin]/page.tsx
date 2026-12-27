@@ -18,12 +18,13 @@ import { getMaxPlayersForGame, canAddBot } from '@/lib/botUtils';
 import type { SyncTurnMeta } from '@/hooks/useTurnStatus';
 import dynamic from 'next/dynamic';
 import JoinRoom from '@/components/lobby/JoinRoom';
-import type { GameType, SnakesLaddersState, HangmanState, SeaBattlePlayerView, MinesweeperView } from '@/types';
+import type { GameType, SnakesLaddersState, HangmanState, SeaBattlePlayerView, MinesweeperView, JuraganKotaView } from '@/types';
 
 const SnakesLaddersContainer = dynamic(() => import('@/components/games/snakes-ladders/SnakesLaddersContainer'));
 const HangmanContainer = dynamic(() => import('@/components/games/hangman/HangmanContainer'));
 const SeaBattleContainer = dynamic(() => import('@/components/games/sea-battle/SeaBattleContainer'));
 const MinesweeperContainer = dynamic(() => import('@/components/games/minesweeper/MinesweeperContainer'));
+const JuraganKotaContainer = dynamic(() => import('@/components/games/juragan-kota/JuraganKotaContainer'));
 
 function RoomPageContent() {
   const params = useParams();
@@ -401,6 +402,8 @@ function RoomPageContent() {
           return <SeaBattleContainer socket={socket!} state={gameState as SeaBattlePlayerView} myId={effectiveMyId} players={players} isSpectator={isSpectator} />;
         case 'minesweeper':
           return <MinesweeperContainer socket={socket!} state={gameState as MinesweeperView} myId={effectiveMyId} players={players} isHost={effectiveIsHost} />;
+        case 'juragan-kota':
+          return <JuraganKotaContainer socket={socket!} state={gameState as JuraganKotaView} myId={effectiveMyId} players={players} isSpectator={isSpectator} />;
         default:
           return <p>Game tidak dikenal</p>;
       }
@@ -605,7 +608,7 @@ function RoomPageContent() {
 
             <Card title="🎯 Pilih Game">
               <div className="space-y-3">
-                {(['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper'] as GameType[]).map((g) => (
+                {(['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper', 'juragan-kota'] as GameType[]).map((g) => (
                   <button
                     key={g}
                     onClick={() => isHost && selectGame(g)}
@@ -617,10 +620,26 @@ function RoomPageContent() {
                     } ${!isHost ? 'opacity-60' : ''}`}
                   >
                     <p className="font-bold text-cute-text">
-                      {g === 'snakes-ladders' ? '🐍 Ular Tangga' : g === 'hangman' ? '💀 Hangman' : g === 'sea-battle' ? '⚓ Sea Battle' : '💣 Minesweeper'}
+                      {g === 'snakes-ladders'
+                        ? '🐍 Ular Tangga'
+                        : g === 'hangman'
+                          ? '💀 Hangman'
+                          : g === 'sea-battle'
+                            ? '⚓ Sea Battle'
+                            : g === 'minesweeper'
+                              ? '💣 Minesweeper'
+                              : '🏙️ Juragan Kota'}
                     </p>
                     <p className="text-sm text-cute-muted">
-                      {g === 'snakes-ladders' ? '2-4 pemain · Dadu 2D · Papan Ular Tangga' : g === 'hangman' ? '2-4 pemain · Tebak kata bareng-bareng' : g === 'sea-battle' ? '2 pemain · Perang kapal di grid' : '2-4 pemain · Co-op · Hindari bom bareng'}
+                      {g === 'snakes-ladders'
+                        ? '2-4 pemain · Dadu 2D · Papan Ular Tangga'
+                        : g === 'hangman'
+                          ? '2-4 pemain · Tebak kata bareng-bareng'
+                          : g === 'sea-battle'
+                            ? '2 pemain · Perang kapal di grid'
+                            : g === 'minesweeper'
+                              ? '2-4 pemain · Co-op · Hindari bom bareng'
+                              : '2-4 pemain · Kartu Properti & Aksi · 3 Set Lengkap Menang'}
                     </p>
                   </button>
                 ))}
