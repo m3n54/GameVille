@@ -10,6 +10,8 @@ export function formatGameName(gameType: GameType | null): string {
       return '⚓ Sea Battle';
     case 'minesweeper':
       return '💣 Minesweeper';
+    case 'juragan-kota':
+      return '🏙️ Juragan Kota';
     default:
       return '🎮 Belum Dipilih';
   }

@@ -50,6 +50,49 @@ export function resolveTurnPlayerId(gameType: GameType | null, gameState: unknow
         : null;
     }
 
+    case 'juragan-kota': {
+      if (state.phase === 'finished') {
+        return null;
+      }
+      if (state.phase === 'actionPending') {
+        const pending = state.pendingAction;
+        if (!pending || typeof pending !== 'object') {
+          return null;
+        }
+        const pendingObj = pending as {
+          targetPlayerIds?: unknown;
+          respondedPlayerIds?: unknown;
+          tolakChain?: unknown;
+        };
+        if (pendingObj.tolakChain && typeof pendingObj.tolakChain === 'object') {
+          const responderId = (pendingObj.tolakChain as { responderId?: unknown }).responderId;
+          return typeof responderId === 'string' && responderId.length > 0 ? responderId : null;
+        }
+        if (!Array.isArray(pendingObj.targetPlayerIds)) {
+          return null;
+        }
+        const responded = new Set<string>(
+          Array.isArray(pendingObj.respondedPlayerIds)
+            ? pendingObj.respondedPlayerIds.filter((id): id is string => typeof id === 'string')
+            : [],
+        );
+        const waiting = pendingObj.targetPlayerIds.find(
+          (id): id is string => typeof id === 'string' && !responded.has(id),
+        );
+        return waiting ?? null;
+      }
+
+      if (!Array.isArray(state.players) || typeof state.currentTurn !== 'number') {
+        return null;
+      }
+      const player = state.players[state.currentTurn];
+      if (!player || typeof player !== 'object') {
+        return null;
+      }
+      const id = (player as { id?: unknown }).id;
+      return typeof id === 'string' ? id : null;
+    }
+
     default:
       return null;
   }
