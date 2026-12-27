@@ -4,12 +4,14 @@ import { snakesLaddersBot } from './strategies/snakesLaddersBot';
 import { seaBattleBot } from './strategies/seaBattleBot';
 import { minesweeperBot } from './strategies/minesweeperBot';
 import { hangmanBot } from './strategies/hangmanBot';
+import { juraganKotaBot } from './strategies/juraganKotaBot';
 
-const STRATEGIES: Partial<Record<GameType, BotStrategy<never>>> = {
+const STRATEGIES: Record<GameType, BotStrategy<never>> = {
   'snakes-ladders': snakesLaddersBot,
   'sea-battle': seaBattleBot,
   'minesweeper': minesweeperBot,
   'hangman': hangmanBot,
+  'juragan-kota': juraganKotaBot,
 };
 
 export function getBotStrategy(gameType: GameType): BotStrategy | undefined {

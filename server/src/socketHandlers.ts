@@ -84,7 +84,7 @@ function safeHandler<A extends unknown[]>(
 // client could otherwise write arbitrary strings into room.gameType (harmless
 // today because game:start re-resolves the engine, but hostile garbage in the
 // shared Room object is broadcast to every client).
-const GAME_TYPES: readonly GameType[] = ['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper'];
+const GAME_TYPES: readonly GameType[] = ['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper', 'juragan-kota'];
 
 function clientIpKey(socket: GameSocket): string | null {
   if (process.env.VITEST) return null;

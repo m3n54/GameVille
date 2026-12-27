@@ -4,6 +4,13 @@ import { HangmanEngine, toHangmanView } from './games/hangman';
 import type { HangmanExtendedState } from './games/hangman';
 import { SeaBattleEngine, seaBattleView, seaBattleSpectatorView } from './games/sea-battle';
 import { MinesweeperEngine, toView } from './games/minesweeper';
+import {
+  JuraganKotaEngine,
+  juraganKotaPlayerView,
+  juraganKotaSpectatorView,
+  getActiveResponderId,
+  type JuraganKotaState,
+} from './games/juragan-kota';
 import { leaveRoom, getRoom, findByPlayer, listRooms, deleteRoom, markPendingExit, expirePendingExits, clearPendingExit, resetRoomForNewGame } from './rooms';
 import { broadcastGameOver, broadcastGameState, dispatchEngineEvents, type IOServer } from './broadcaster';
 import { cancelBotTurn, cancelAllBotTurns, scheduleBotTurnIfNeeded } from './bots/botRunner';
@@ -40,6 +47,7 @@ export const engines: Record<string, BaseGame> = {
   'hangman': new HangmanEngine(),
   'sea-battle': new SeaBattleEngine(),
   'minesweeper': new MinesweeperEngine(),
+  'juragan-kota': new JuraganKotaEngine(),
 };
 
 type IO = IOServer;
@@ -77,7 +85,7 @@ export function evictDisconnectedPlayers(io: IO, roomId: string): void {
 //   - hangman clients never receive the secret word until game over
 //   - per-player games (e.g. sea-battle) give each player their own view while
 //     spectators receive a stripped neutral view (stateForSpectator)
-export const PER_PLAYER_GAMES: ReadonlySet<GameType> = new Set(['sea-battle']);
+export const PER_PLAYER_GAMES: ReadonlySet<GameType> = new Set(['sea-battle', 'juragan-kota']);
 
 export function isPerPlayerGame(gameType: string): boolean {
   return PER_PLAYER_GAMES.has(gameType as GameType);
@@ -87,11 +95,13 @@ export function stateForClient(gameType: string, state: unknown, forPlayerId?: s
   if (gameType === 'minesweeper') return toView(state as Parameters<typeof toView>[0]);
   if (gameType === 'hangman') return toHangmanView(state as HangmanExtendedState);
   if (gameType === 'sea-battle') return seaBattleView(state as Parameters<typeof seaBattleView>[0], forPlayerId);
+  if (gameType === 'juragan-kota') return juraganKotaPlayerView(state as JuraganKotaState, forPlayerId);
   return state;
 }
 
 export function stateForSpectator(gameType: string, state: unknown): unknown {
   if (gameType === 'sea-battle') return seaBattleSpectatorView(state as Parameters<typeof seaBattleSpectatorView>[0]);
+  if (gameType === 'juragan-kota') return juraganKotaSpectatorView(state as JuraganKotaState);
   if (gameType === 'minesweeper') return toView(state as Parameters<typeof toView>[0]);
   if (gameType === 'hangman') return toHangmanView(state as HangmanExtendedState);
   return state;
@@ -113,6 +123,14 @@ export function endRoomSpectators(io: IO, roomId: string, reason: string): void 
 // currentTurn index vs. playerOrder). Centralize that lookup — it was duplicated
 // in the disconnect handler and each engine's action flow.
 export function computeNextTurnId(instance: GameInstance): string | null {
+  if (instance.gameType === 'juragan-kota') {
+    const jk = instance.state as JuraganKotaState;
+    if (jk.winner != null || jk.phase === 'finished') return null;
+    if (jk.phase === 'actionPending' && jk.pendingAction) {
+      return getActiveResponderId(jk.pendingAction);
+    }
+    return jk.players[jk.currentTurn]?.id ?? null;
+  }
   const s = instance.state as {
     currentTurn?: number | string;
     players?: { id: string }[];
@@ -331,6 +349,24 @@ export function renameEnginePlayerId(gameType: string, state: unknown, oldId: st
       if (s.currentTurn === oldId) s.currentTurn = newId;
       break;
     }
+    case 'juragan-kota': {
+      const jk = state as JuraganKotaState;
+      for (const p of jk.players ?? []) {
+        if (p.id === oldId) p.id = newId;
+      }
+      if (jk.winner === oldId) jk.winner = newId;
+      const pending = jk.pendingAction;
+      if (pending) {
+        if (pending.sourcePlayerId === oldId) pending.sourcePlayerId = newId;
+        pending.targetPlayerIds = pending.targetPlayerIds.map((id) => (id === oldId ? newId : id));
+        pending.respondedPlayerIds = pending.respondedPlayerIds.map((id) => (id === oldId ? newId : id));
+        if (pending.tolakChain) {
+          if (pending.tolakChain.initiatorTargetId === oldId) pending.tolakChain.initiatorTargetId = newId;
+          if (pending.tolakChain.responderId === oldId) pending.tolakChain.responderId = newId;
+        }
+      }
+      break;
+    }
   }
 }
 
@@ -345,7 +381,7 @@ export const TURN_TIMEOUT_MS = 90_000;
 
 export function isTurnTimeoutActive(instance: GameInstance): boolean {
   if ((instance.state as { winner?: unknown })?.winner != null) return false;
-  if (instance.gameType === 'snakes-ladders') return true;
+  if (instance.gameType === 'snakes-ladders' || instance.gameType === 'juragan-kota') return true;
   if (instance.gameType === 'minesweeper' || instance.gameType === 'sea-battle') {
     const phase = (instance.state as { phase?: string })?.phase;
     return phase === 'playing';
@@ -373,6 +409,7 @@ function syntheticActionFor(gameType: string): string {
     case 'snakes-ladders': return 'roll';
     case 'minesweeper': return 'pass';
     case 'sea-battle': return 'pass';
+    case 'juragan-kota': return 'pass';
     default: return 'pass'; // hangman & future games — timeout is a pass
   }
 }

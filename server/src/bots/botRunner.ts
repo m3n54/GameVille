@@ -66,6 +66,10 @@ export function findActionableBotId(
     return null;
   }
 
+  // For juragan-kota, computeNextTurnId already resolves the active responder
+  // during phase === 'actionPending' (tolakChain.responderId or next unpaid target)
+  // and the turn owner during 'play'/'discard', so reactive bot responses are
+  // picked up automatically here without duplicating phase logic.
   const currentId = computeNextTurnId(instance);
   if (!currentId) return null;
   const currentPlayer = room.players.find((p) => p.id === currentId);
@@ -99,6 +103,9 @@ export function fallbackActionFor(instance: GameInstance): { type: string; paylo
   }
   if (instance.gameType === 'snakes-ladders') {
     return { type: 'roll' };
+  }
+  if (instance.gameType === 'juragan-kota') {
+    return { type: 'pass' };
   }
   if ((instance.gameType === 'minesweeper' || instance.gameType === 'sea-battle') && phase === 'playing') {
     return { type: 'pass' };

@@ -61,7 +61,7 @@ export function broadcastGameOver(
   onAfterGameOver?: (roomId: string) => void,
   opts?: { isPerPlayer?: boolean; projectSpectatorState?: SpectatorProjector },
 ): void {
-  const isPerPlayer = opts?.isPerPlayer ?? (instance.gameType === 'sea-battle');
+  const isPerPlayer = opts?.isPerPlayer ?? (instance.gameType === 'sea-battle' || instance.gameType === 'juragan-kota');
   broadcastGameState(io, instance, projectState, {
     isPerPlayer,
     projectSpectatorState: opts?.projectSpectatorState,
@@ -100,7 +100,7 @@ export function dispatchEngineEvents(
   },
 ): void {
   const { projectState, projectSpectatorState, games, actingSocket, onAfterGameOver, getTimerMeta } = opts;
-  const isPerPlayer = opts.isPerPlayer ?? (instance.gameType === 'sea-battle');
+  const isPerPlayer = opts.isPerPlayer ?? (instance.gameType === 'sea-battle' || instance.gameType === 'juragan-kota');
   const timerMeta = getTimerMeta ? getTimerMeta(instance) : null;
   const audience = () => io.to(instance.roomId).to(spectatorChannel(instance.roomId));
   const emitState = () =>
@@ -156,6 +156,14 @@ export function dispatchEngineEvents(
       case 'shipsPlaced':
         emitState();
         audience().emit('game:action', { type: 'shipsPlaced', ...event.data });
+        break;
+      case 'jkUpdate':
+        emitState();
+        audience().emit('game:action', {
+          type: 'jkUpdate',
+          ...event.data,
+          ...(timerMeta ?? {}),
+        });
         break;
       case 'error':
         // Synthetic timeout errors have no actingSocket and stay silent.
