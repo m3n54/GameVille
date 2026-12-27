@@ -182,6 +182,13 @@ export default function ActionModal({
     setSelectedTargetColor(defaultTargetColor);
   }, [card.id]);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  // Move keyboard focus into the dialog immediately on mount
+  useEffect(() => {
+    dialogRef.current?.focus();
+  }, []);
+
   // Close on Escape key
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -882,17 +889,19 @@ export default function ActionModal({
     <div
       className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4"
       onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="jk-action-modal-title"
     >
       <motion.div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="jk-action-modal-title"
         initial={{ opacity: 0, scale: 0.94, y: 12 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.94, y: 12 }}
         transition={{ duration: 0.18 }}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-cute bg-white border-2 border-pink-100 shadow-xl p-5 space-y-4"
+        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-cute bg-white border-2 border-pink-100 shadow-xl p-5 space-y-4 focus:outline-none"
       >
         {/* Modal Header */}
         <div className="flex items-start justify-between gap-3">

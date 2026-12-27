@@ -55,7 +55,7 @@ export default function PlayerCard({ player, isMe, canRemove = false, onRemove }
           onClick={onRemove}
           aria-label={`Hapus ${player.nickname}`}
           title="Hapus Bot"
-          className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors"
+          className="w-11 h-11 rounded-full flex items-center justify-center text-sm font-bold text-gray-500 hover:text-red-500 hover:bg-red-50 transition-colors shrink-0"
         >
           ✕
         </button>

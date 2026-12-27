@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
 
@@ -12,44 +12,86 @@ interface JoinRoomProps {
   submitting?: boolean;
   /** Pre-fill the PIN field (used when arriving from /room/[pin] without membership). */
   initialPin?: string;
+  /** Monotonic selection counter so re-clicking the same public room refills the PIN. */
+  pinSelectionSeq?: number;
 }
 
-const COLORS = ['#FF9BB5', '#A8D8EA', '#B5EAD7', '#FFD3B6', '#C3AED6', '#FFB347'];
-const EMOJIS = ['🦊', '🐰', '🐼', '🐱', '🦁', '🐸', '🐵', '🐶'];
+const COLORS = [
+  { hex: '#FF9BB5', label: 'Merah Muda' },
+  { hex: '#A8D8EA', label: 'Biru Langit' },
+  { hex: '#B5EAD7', label: 'Hijau Mint' },
+  { hex: '#FFD3B6', label: 'Persik' },
+  { hex: '#C3AED6', label: 'Ungu Lavender' },
+  { hex: '#FFB347', label: 'Oranye' },
+] as const;
 
-export default function JoinRoom({ onJoin, error, submitting = false, initialPin }: JoinRoomProps) {
+const EMOJIS = [
+  { icon: '🦊', label: 'Rubah' },
+  { icon: '🐰', label: 'Kelinci' },
+  { icon: '🐼', label: 'Panda' },
+  { icon: '🐱', label: 'Kucing' },
+  { icon: '🦁', label: 'Singa' },
+  { icon: '🐸', label: 'Katak' },
+  { icon: '🐵', label: 'Monyet' },
+  { icon: '🐶', label: 'Anjing' },
+] as const;
+
+export default function JoinRoom({
+  onJoin,
+  error,
+  submitting = false,
+  initialPin,
+  pinSelectionSeq,
+}: JoinRoomProps) {
+  const pinId = useId();
+  const nicknameId = useId();
   const [pin, setPin] = useState(initialPin ?? '');
   const [nickname, setNickname] = useState('');
-  const [color, setColor] = useState<string>(COLORS[0] ?? '#FF9BB5');
-  const [emoji, setEmoji] = useState<string>(EMOJIS[0] ?? '🦊');
+  const [color, setColor] = useState<string>(COLORS[0].hex);
+  const [emoji, setEmoji] = useState<string>(EMOJIS[0].icon);
 
   useEffect(() => {
     if (initialPin) setPin(initialPin);
-  }, [initialPin]);
+  }, [initialPin, pinSelectionSeq]);
 
   return (
     <div className="space-y-4">
-      <Input
-        value={pin}
-        onChange={(v) => setPin(v.replace(/\D/g, '').slice(0, 6))}
-        placeholder="Kode ruang (6 angka)..."
-        maxLength={6}
-      />
-      <Input
-        value={nickname}
-        onChange={setNickname}
-        placeholder="Nama panggilan..."
-        maxLength={12}
-      />
+      <div>
+        <label htmlFor={pinId} className="block text-sm font-semibold text-cute-text mb-1">
+          Kode ruang
+        </label>
+        <Input
+          id={pinId}
+          value={pin}
+          onChange={(v) => setPin(v.replace(/\D/g, '').slice(0, 6))}
+          placeholder="Kode ruang (6 angka)..."
+          maxLength={6}
+        />
+      </div>
+      <div>
+        <label htmlFor={nicknameId} className="block text-sm font-semibold text-cute-text mb-1">
+          Nama panggilan
+        </label>
+        <Input
+          id={nicknameId}
+          value={nickname}
+          onChange={setNickname}
+          placeholder="Nama panggilan..."
+          maxLength={12}
+        />
+      </div>
       <div>
         <p className="text-sm font-semibold text-cute-text mb-2">Warna</p>
-        <div className="flex gap-2">
-          {COLORS.map((c) => (
+        <div className="flex gap-2 flex-wrap">
+          {COLORS.map(({ hex, label }) => (
             <button
-              key={c}
-              onClick={() => setColor(c)}
-              className={`w-8 h-8 rounded-full transition-transform ${color === c ? 'scale-125 ring-2 ring-offset-2 ring-pink-300' : ''}`}
-              style={{ backgroundColor: c }}
+              key={hex}
+              type="button"
+              onClick={() => setColor(hex)}
+              aria-label={`Pilih warna ${label}`}
+              aria-pressed={color === hex}
+              className={`w-11 h-11 rounded-full transition-transform ${color === hex ? 'scale-110 ring-2 ring-offset-2 ring-pink-400' : ''}`}
+              style={{ backgroundColor: hex }}
             />
           ))}
         </div>
@@ -57,15 +99,18 @@ export default function JoinRoom({ onJoin, error, submitting = false, initialPin
       <div>
         <p className="text-sm font-semibold text-cute-text mb-2">Avatar</p>
         <div className="flex gap-2 flex-wrap">
-          {EMOJIS.map((e) => (
+          {EMOJIS.map(({ icon, label }) => (
             <button
-              key={e}
-              onClick={() => setEmoji(e)}
-              className={`text-2xl w-10 h-10 flex items-center justify-center rounded-full transition-transform ${
-                emoji === e ? 'scale-125 bg-pink-100 ring-2 ring-pink-300' : ''
+              key={icon}
+              type="button"
+              onClick={() => setEmoji(icon)}
+              aria-label={`Pilih avatar ${label}`}
+              aria-pressed={emoji === icon}
+              className={`text-2xl w-11 h-11 flex items-center justify-center rounded-full transition-transform ${
+                emoji === icon ? 'scale-110 bg-pink-100 ring-2 ring-pink-400' : ''
               }`}
             >
-              {e}
+              {icon}
             </button>
           ))}
         </div>

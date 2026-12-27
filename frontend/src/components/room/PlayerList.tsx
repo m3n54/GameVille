@@ -25,9 +25,9 @@ export default function PlayerList({
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="font-bold text-cute-text text-lg">
+        <h2 className="font-bold text-cute-text text-lg">
           Pemain ({players.length}/{maxPlayers})
-        </h3>
+        </h2>
         {canManageBots && onAddBot && (
           <button
             type="button"
