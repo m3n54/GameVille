@@ -1,20 +1,22 @@
 # 🎮 GameVille — Multiplayer Web Game Platform
 
-Platform multiplayer web game realtime buat main bareng teman! 🐍💀⚓
+Platform multiplayer web game realtime buat main bareng teman (dengan dukungan AI bot, ruang publik, & mode penonton)! 🐍💀⚓💣🏙️
 
 ## Games
 
 | Game | Pemain | Deskripsi |
 |------|--------|-----------|
-| 🐍 **Ular Tangga** | 2–4 | Papan 3D isometric, dadu 3D, lempar dan naik/turun |
-| 💀 **Hangman** | 2–4 | Tebak kata bareng-bareng, co-op mode |
-| ⚓ **Sea Battle** | 2 | Perang kapal di grid, tembak koordinat lawan |
+| 🐍 **Snakes & Ladders** | 2–4 | Papan 2D SVG interaktif, dadu animasi, ular & tangga acak per ronde |
+| 💀 **Hangman** | 2–4 | Tebak kata bareng-bareng dalam mode co-op (Bahasa Indonesia & English) |
+| ⚓ **Sea Battle** | 2 | Perang kapal di grid 10×10, penempatan manual/otomatis dengan proteksi anti-cheat |
+| 💣 **Minesweeper Co-op** | 2–4 | Buka sel ranjau bersama dalam mode Santai atau Tantangan (4 tingkat kesulitan) |
+| 🏙️ **Juragan Kota** | 2–4 | Permainan kartu properti Nusantara 80 kartu — bangun distrik, kumpulkan bank, & mainkan kartu aksi |
 
 ## Tech Stack
 
-- **Frontend:** Next.js 14, TypeScript, Tailwind CSS, Three.js (@react-three/fiber), Socket.io
-- **Backend:** Node.js, Express, Socket.io, TypeScript
-- **Hosting:** Vercel (FE) + Render (BE)
+- **Frontend:** Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS, Framer Motion, Socket.IO Client
+- **Backend:** Node.js 20, Express, Socket.IO, TypeScript
+- **Deployment:** Single-Container All-in-One Docker (`Dockerfile.all-in-one` + `docker-compose.yml`, recommended)
 
 ## Development
 
@@ -24,16 +26,25 @@ cd server
 npm install
 npm run dev    # → http://localhost:3001
 
-# Client (terminal lain)
+# Frontend (terminal lain)
 cd frontend
 npm install
 npm run dev    # → http://localhost:3000
 ```
 
+Lihat [`.env.example`](.env.example) untuk daftar lengkap variabel lingkungan server, frontend, dan Docker.
+
+## Deployment
+
+- **Direkomendasikan (Single-Container Docker All-in-One):** Lihat [docs/DEPLOY.md](docs/DEPLOY.md) untuk panduan deploy satu container (VPS, Oracle Cloud Always Free ARM64, homelab + Cloudflare Tunnel, atau Caddy).
+- **Split Deploy (Legacy Vercel + Render / HF Spaces):** Lihat [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
 ## Structure
 
 ```
-frontend/   → Next.js 14 App Router (player UI + 3D games)
-server/     → Express + Socket.io (room & game logic)
-shared/     → TypeScript types (FE + BE)
+frontend/   → Next.js 14 App Router (UI, lobby, & 2D game boards)
+server/     → Express + Socket.IO (authoritative rooms, bots, & game engines)
+shared/     → Shared TypeScript types & socket event contracts
+scripts/    → All-in-one container entrypoint scripts
+docs/       → Deployment guides, audits, & design specs
 ```

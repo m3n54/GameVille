@@ -1,5 +1,6 @@
 services:
   gameville:
+    image: gameville:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: Dockerfile.all-in-one
@@ -8,10 +9,15 @@ services:
     container_name: gameville
     restart: unless-stopped
     ports:
-      - "${PORT:-3000}:3000"
+      # Bind to 127.0.0.1 by default (safe behind Caddy / Cloudflare Tunnel).
+      # Set BIND_ADDR=0.0.0.0 only if exposing directly on LAN/VPS without a local proxy.
+      - "${BIND_ADDR:-127.0.0.1}:${PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
+      # Set TRUST_PROXY=true ONLY when running behind a trusted reverse proxy
+      # (Caddy / Cloudflare Tunnel / Nginx) that overwrites X-Forwarded-* headers.
+      TRUST_PROXY: ${TRUST_PROXY:-false}
       # Opsional: origin tambahan jika butuh akses cross-origin selain mode single-origin
       # CORS_ORIGIN: https://play.domainkamu.com
     healthcheck:

@@ -1,12 +1,18 @@
-# Deployment Guide — GameVille
+# Deployment Guide — GameVille (Legacy Split Deploy)
 
-Two-service deploy: **frontend on Vercel**, **backend on Render**. Both
-require environment variables set in their dashboards (no `.env` file is
-shipped to production).
+> **Recommended Deployment:** For most setups (VPS, Oracle Cloud ARM64, or
+> homelab + Cloudflare Tunnel), use the **Single-Container All-in-One Docker**
+> path documented in [`docs/DEPLOY.md`](./DEPLOY.md). It bundles Next.js
+> standalone and Express + Socket.IO on a single origin with zero CORS setup.
+>
+> Use this document only if you specifically want a legacy two-service split
+> deployment (**frontend on Vercel**, **backend on Render** or **Hugging Face
+> Spaces**). Both services require environment variables set in their dashboards
+> (no `.env` file is shipped to production).
 
 ## 1. Backend — Render
 
-The Express + Socket.io server.
+The Express + Socket.IO server.
 
 ### One-time setup
 1. Push the repo to GitHub (or GitLab/Bitbucket) and link the repo to Render as
@@ -20,14 +26,15 @@ The Express + Socket.io server.
 ### Required environment variables
 Set these in **Render Dashboard → Service → Environment**:
 
-| Key           | Value                                                              |
-|---------------|--------------------------------------------------------------------|
-| `PORT`        | `3001` (Render injects its own; this is a fallback for local)      |
-| `CORS_ORIGIN` | `https://gameville.vercel.app,https://*.vercel.app`                |
+| Key           | Value                                                                      |
+|---------------|----------------------------------------------------------------------------|
+| `PORT`        | `3001` (Render injects its own; this is a fallback for local)              |
+| `CORS_ORIGIN` | `https://game-ville-neon.vercel.app,https://game-ville-neon-*.vercel.app`  |
 
-`CORS_ORIGIN` accepts comma-separated origins. The `https://*.vercel.app`
-suffix wildcard is matched by the server's `isOriginAllowed` helper and
-covers **every Vercel preview deployment** without enumerating branch URLs.
+`CORS_ORIGIN` accepts comma-separated origins. The project-scoped single-label
+wildcard `https://game-ville-neon-*.vercel.app` is matched by the server's
+`isOriginAllowed` helper and covers **only this project's Vercel preview
+deployments** without allowing arbitrary third-party Vercel apps.
 
 > **Free-tier cold start**: Render spins the service down after 15 min idle.
 > The first request after that takes ~50 s. Plan a warm-up or upgrade the
@@ -78,8 +85,9 @@ missing the preview URL pattern. Update Render and redeploy.
 ## 4. Free-tier gotchas
 
 - **Render cold start**: ~50 s first request after idle (see above).
-- **Vercel preview deployments** get unique hostnames; the `https://*.vercel.app`
-  wildcard suffix in `CORS_ORIGIN` handles them automatically.
+- **Vercel preview deployments** get unique hostnames; the project-scoped
+  `https://game-ville-neon-*.vercel.app` wildcard pattern in `CORS_ORIGIN`
+  handles them automatically.
 - **No database**: rooms and games live in-memory. A Render restart wipes
   every active room — expected for the MVP, document for users.
 - **WebSocket idle**: Render proxies WebSocket fine; no extra config.

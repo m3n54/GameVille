@@ -24,25 +24,38 @@ Di dalam container:
 git clone <URL_REPO_GAMEVILLE> gameville
 cd gameville
 
-# Build & jalankan di background
-docker compose up -d --build
+# Build & jalankan dengan tag versi (memudahkan rollback)
+IMAGE_TAG=$(git rev-parse --short HEAD) docker compose up -d --build
 
-# Verifikasi healthcheck
-curl http://localhost:3000/health
-# Output: {"status":"ok","rooms":0}
+# Verifikasi healthcheck (memverifikasi Express + Next.js upstream)
+curl http://127.0.0.1:3000/health
+# Output: {"status":"ok","rooms":0,"upstream":"ok"}
 ```
 
-Akses aplikasi di `http://<IP_SERVER>:3000`.
+> **Binding Port Aman:** Default `docker-compose.yml` mengikat port ke `127.0.0.1:3000` agar hanya bisa diakses oleh reverse proxy lokal (Caddy / Cloudflare Tunnel). Jika ingin diakses langsung via IP LAN/VPS tanpa proxy, jalankan dengan `BIND_ADDR=0.0.0.0 docker compose up -d`.
 
 ### Mengubah Port Publik
 ```bash
 PORT=8080 docker compose up -d
 ```
 
-### Update Aplikasi
+### Update & Rollback Aplikasi
+
+> **Catatan State In-Memory:** Seluruh state ruang, pemain, dan permainan disimpan di RAM proses Node. Sebelum deploy ulang, periksa `curl http://127.0.0.1:3000/health` untuk memastikan `rooms: 0` (atau informasikan jeda singkat ke pemain karena restart mereset ruang aktif).
+
 ```bash
+# 1. Catat tag image berjalan sebelum update
+docker inspect --format='{{.Config.Image}}' gameville
+
+# 2. Pull & build tag baru
 git pull
-docker compose up -d --build
+IMAGE_TAG=$(git rev-parse --short HEAD) docker compose up -d --build
+
+# 3. Verifikasi health
+curl -f http://127.0.0.1:3000/health
+
+# 4. Rollback cepat ke tag sebelumnya bila rilis bermasalah (tanpa rebuild)
+IMAGE_TAG=<TAG_SEBELUMNYA> docker compose up -d --no-build
 ```
 
 ### Catatan Oracle Cloud Always Free (ARM64)
@@ -64,7 +77,7 @@ cloudflared tunnel --url http://localhost:3000
 1. Buat tunnel di dashboard **Cloudflare Zero Trust → Networks → Tunnels**.
 2. Jalankan konektor `cloudflared` di server yang sama.
 3. Tambahkan **Public Hostname** (mis. `play.domainkamu.com`) dengan Service `HTTP` → `localhost:3000`.
-4. Mode single-origin otomatis mencocokkan `X-Forwarded-Host` / `Host` dengan `Origin`, sehingga HTTP dan WebSocket langsung bekerja aman tanpa melonggarkan cross-origin CORS.
+4. Jalankan container dengan `TRUST_PROXY=true` (dan tetap pakai default `BIND_ADDR=127.0.0.1`) agar mode single-origin mempercayai `X-Forwarded-Host` / `X-Forwarded-Proto` dari tunnel secara aman tanpa membuka akses langsung ke port `3000`.
 
 ---
 
@@ -89,8 +102,8 @@ Mode terpisah yang sudah ada tetap berfungsi penuh (file `Dockerfile` di root ti
 ### 1. Backend di Hugging Face Spaces (Docker SDK)
 - HF Spaces menggunakan `Dockerfile` root (`PORT=7860`, tanpa `NEXT_INTERNAL_URL`).
 - Set environment variable di Space Settings:
-  - `CORS_ORIGIN`: URL Vercel produksi dan preview (dipisahkan koma), misalnya:
-    `https://gameville.vercel.app,https://*.vercel.app`
+  - `CORS_ORIGIN`: URL Vercel produksi dan preview khusus proyek (dipisahkan koma), misalnya:
+    `https://game-ville-neon.vercel.app,https://game-ville-neon-*.vercel.app`
 
 ### 2. Frontend di Vercel
 - Set **Root Directory** ke `frontend`.
@@ -105,6 +118,9 @@ Mode terpisah yang sudah ada tetap berfungsi penuh (file `Dockerfile` di root ti
 | --- | --- | --- |
 | `PORT` | `3001` (standalone) / `3000` (all-in-one) / `7860` (HF Spaces) | Port HTTP + Socket.IO yang diekspos server |
 | `NEXT_PORT` | `3002` | Port loopback internal Next.js di mode all-in-one |
-| `NEXT_INTERNAL_URL` | *(kosong)* | Bila diset (mis. `http://127.0.0.1:3002`), mengaktifkan proxy fallback ke Next.js & izin CORS single-origin berbasis `Host` |
+| `NEXT_INTERNAL_URL` | *(kosong)* | Bila diset (mis. `http://127.0.0.1:3002`), mengaktifkan proxy fallback ke Next.js, probe upstream di `/health`, & izin CORS single-origin berbasis `Host` |
+| `TRUST_PROXY` | `false` | Set `true` **hanya** jika berjalan di belakang reverse proxy tepercaya (Caddy / Cloudflare Tunnel / Nginx) yang menimpa header `X-Forwarded-Host`/`X-Forwarded-Proto` |
+| `BIND_ADDR` | `127.0.0.1` | Alamat bind host di `docker-compose.yml` (`0.0.0.0` hanya jika tanpa proxy lokal) |
+| `IMAGE_TAG` | `latest` | Tag image Docker di `docker-compose.yml` untuk rilis bertag & rollback cepat |
 | `NEXT_PUBLIC_SERVER_URL` | `http://localhost:3001` | Build-time env frontend. Gunakan `same-origin` untuk single-container, atau URL backend penuh untuk Vercel |
-| `CORS_ORIGIN` | `http://localhost:3000` | Daftar origin cross-origin yang diizinkan (pisahkan dengan koma; mendukung wildcard `https://*.domain.tld`) |
+| `CORS_ORIGIN` | `http://localhost:3000` | Daftar origin cross-origin yang diizinkan (pisahkan dengan koma; mendukung single-label wildcard seperti `https://game-ville-neon-*.vercel.app`) |

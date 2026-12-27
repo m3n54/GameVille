@@ -8,9 +8,9 @@ services:
     envVars:
       - key: PORT
         value: 3001
-      # Comma-separated origins. Wildcard suffix `https://*.vercel.app` is supported
-      # by the server's `isOriginAllowed` matcher — covers every preview deployment
-      # without enumerating each branch URL.
+      # Comma-separated origins. Single-label project-scoped wildcard
+      # `https://game-ville-neon-*.vercel.app` matches only this project's
+      # preview deployments without allowing arbitrary third-party Vercel apps.
       - key: CORS_ORIGIN
-        value: https://game-ville-neon.vercel.app,https://*.vercel.app
+        value: https://game-ville-neon.vercel.app,https://game-ville-neon-*.vercel.app
     healthCheckPath: /health
