@@ -265,9 +265,16 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
 
     const intervalId = setInterval(() => {
       if (deadlineRef.current === null) return;
+      const prev = remainingMsRef.current;
       const next = Math.max(0, deadlineRef.current - performance.now());
       remainingMsRef.current = next;
-      setRemainingMs(next);
+      if (
+        next <= 0 ||
+        prev === null ||
+        Math.ceil(next / 1000) !== Math.ceil(prev / 1000)
+      ) {
+        setRemainingMs(next);
+      }
       if (next <= 0) {
         deadlineRef.current = null;
         clearInterval(intervalId);

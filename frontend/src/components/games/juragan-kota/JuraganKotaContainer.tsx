@@ -154,6 +154,17 @@ export default function JuraganKotaContainer({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeWildcardMove]);
 
+  const handleCloseActionModal = useCallback(() => {
+    setSelectedHandCardId(null);
+  }, []);
+
+  const handleMoveWildcard = useCallback(
+    (card: JuraganCard, currentColor: DistrictColor) => {
+      setWildcardMoveTarget({ card, currentColor });
+    },
+    [],
+  );
+
   if (!view) {
     return (
       <div className="flex items-center justify-center h-64">
@@ -185,8 +196,11 @@ export default function JuraganKotaContainer({
       {/* Top Status Bar */}
       <div className="rounded-cute bg-white/95 border-2 border-pink-100 shadow-soft p-3 sm:p-4 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {/* Deck, Discard & Action counters */}
+          {/* Game Title + Deck, Discard & Action counters */}
           <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold">
+            <h2 className="text-sm font-extrabold text-cute-text mr-1">
+              🏙️ Juragan Kota
+            </h2>
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200">
               🃏 Dek: {view.deckCount}
             </span>
@@ -319,9 +333,7 @@ export default function JuraganKotaContainer({
                 waitingResponderId === myPlayer.id
               }
               canMoveWildcards={canMoveWildcards}
-              onMoveWildcard={(card, currentColor) =>
-                setWildcardMoveTarget({ card, currentColor })
-              }
+              onMoveWildcard={handleMoveWildcard}
             />
           )}
 
@@ -335,9 +347,9 @@ export default function JuraganKotaContainer({
             >
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-extrabold text-cute-text">
+                  <h2 className="text-sm font-extrabold text-cute-text">
                     🃏 Kartu di Tangan ({myHand.length})
-                  </h3>
+                  </h2>
                   {myHand.length > 7 && (
                     <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black">
                       Batas akhir giliran: 7
@@ -399,13 +411,14 @@ export default function JuraganKotaContainer({
             playersMeta={players}
             rentMultiplier={view.rentMultiplier}
             onEmitAction={emitAction}
-            onClose={() => setSelectedHandCardId(null)}
+            onClose={handleCloseActionModal}
           />
         )}
 
         {isMyPendingResponse && view.pendingAction && myPlayer && (
           <ResponseModal
             key="jk-response-modal"
+            socket={socket}
             pendingAction={view.pendingAction}
             myPlayer={myPlayer}
             allPlayersView={view.players}
@@ -417,6 +430,7 @@ export default function JuraganKotaContainer({
         {isMyDiscard && myPlayer && myHand.length > 7 && (
           <DiscardModal
             key="jk-discard-modal"
+            socket={socket}
             hand={myHand}
             onDiscard={(cardIds) =>
               emitAction({ type: 'jk:discard', payload: { cardIds } })

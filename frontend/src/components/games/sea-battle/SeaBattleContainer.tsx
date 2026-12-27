@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Socket } from 'socket.io-client';
 import { motion, AnimatePresence } from 'framer-motion';
 import Grid from './Grid';
@@ -45,6 +45,13 @@ export default function SeaBattleContainer({
   isSpectator = false,
 }: Props) {
   const [gameState, setGameState] = useState<SeaBattlePlayerView | null>(initial);
+
+  // Hydrate if initial prop arrives after first mount while gameState is still empty
+  useEffect(() => {
+    if (initial && !gameState) {
+      setGameState(initial);
+    }
+  }, [initial, gameState]);
   const [message, setMessage] = useState('');
   const [shotFeedback, setShotFeedback] = useState('');
   const [lastShot, setLastShot] = useState<{
@@ -59,8 +66,11 @@ export default function SeaBattleContainer({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [orientation, setOrientation] = useState<'H' | 'V'>('H');
   const [setupHint, setSetupHint] = useState('');
-  // H6: tracked timers so unmount clears them (no setState-on-unmount warnings).
-  const timersRef = useRef<Set<number>>(new Set());
+  const [submittingPlacement, setSubmittingPlacement] = useState(false);
+  // P2-7: dedicated message & shot feedback timer refs so concurrent events
+  // cancel stale clears rather than sharing a Set.
+  const messageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const playersRef = useRef<Player[]>(players);
   const player1IdRef = useRef<string | null>(initial?.player1Id ?? null);
   useEffect(() => {
@@ -75,12 +85,17 @@ export default function SeaBattleContainer({
   // null so identity keeps a single `string | null` shape across containers.
   const myId = isSpectator ? null : (myIdProp ?? socket.id ?? null);
 
-  // H6: clear all pending timers on unmount.
+  // H6 + P2-7: clear dedicated pending timers on unmount.
   useEffect(() => {
-    const timers = timersRef.current;
     return () => {
-      timers.forEach(clearTimeout);
-      timers.clear();
+      if (messageTimerRef.current) {
+        clearTimeout(messageTimerRef.current);
+        messageTimerRef.current = null;
+      }
+      if (shotTimerRef.current) {
+        clearTimeout(shotTimerRef.current);
+        shotTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -98,15 +113,28 @@ export default function SeaBattleContainer({
 
   const myShipsPlaced = (gameState?.myShips ?? []).length > 0;
 
-  // SB-1: once the server confirms a fleet (auto or manual), the draft is
-  // obsolete — clearing even when Acak committed the fleet.
+  // SB-1 + P2-7: once the server confirms a fleet (auto or manual), clear
+  // the local draft and in-flight submit lock.
   useEffect(() => {
     if (myShipsPlaced) {
       setDraftShips([]);
       setSelectedId(null);
       setSetupHint('');
+      setSubmittingPlacement(false);
     }
   }, [myShipsPlaced]);
+
+  // P2-7: release placement submit lock if server rejects placeShips/autoPlace.
+  useEffect(() => {
+    if (!socket) return;
+    const handleRoomError = () => {
+      setSubmittingPlacement(false);
+    };
+    socket.on('room:error', handleRoomError);
+    return () => {
+      socket.off('room:error', handleRoomError);
+    };
+  }, [socket]);
 
   // React to game events
   useEffect(() => {
@@ -147,15 +175,19 @@ export default function SeaBattleContainer({
             setShotFeedback(byMe ? '💨 Meleset!' : '💨 Tembakan lawan meleset!');
           }
         }
-        const id = window.setTimeout(() => {
+        if (shotTimerRef.current) clearTimeout(shotTimerRef.current);
+        shotTimerRef.current = setTimeout(() => {
           setLastShot(null);
           setShotFeedback('');
-          timersRef.current.delete(id);
+          shotTimerRef.current = null;
         }, 2000);
-        timersRef.current.add(id);
       }
 
       if (action.type === 'turn') {
+        if (messageTimerRef.current) {
+          clearTimeout(messageTimerRef.current);
+          messageTimerRef.current = null;
+        }
         if (!isSpectator && action.nextPlayerId === myId) {
           setMessage('Giliranmu! Pilih target 🎯');
         } else {
@@ -169,6 +201,10 @@ export default function SeaBattleContainer({
       }
 
       if (action.type === 'gameStart') {
+        if (messageTimerRef.current) {
+          clearTimeout(messageTimerRef.current);
+          messageTimerRef.current = null;
+        }
         setMessage('Game dimulai! Giliran pertama! 🚀');
       }
 
@@ -185,11 +221,11 @@ export default function SeaBattleContainer({
         } else {
           setMessage('Lawan sudah menempatkan kapal. Saatnya kamu! 🚢');
         }
-        const id = window.setTimeout(() => {
+        if (messageTimerRef.current) clearTimeout(messageTimerRef.current);
+        messageTimerRef.current = setTimeout(() => {
           setMessage('');
-          timersRef.current.delete(id);
+          messageTimerRef.current = null;
         }, 3000);
-        timersRef.current.add(id);
       }
     };
 
@@ -198,13 +234,12 @@ export default function SeaBattleContainer({
   }, [socket, myId, isSpectator]);
 
   const autoPlace = useCallback(() => {
-    if (isSpectator) return;
+    if (isSpectator || submittingPlacement) return;
+    setSubmittingPlacement(true);
     socket.emit('game:action', { type: 'autoPlace' });
-    setDraftShips([]);
-    setSelectedId(null);
     setSetupHint('');
     setMessage('Menempatkan kapal...');
-  }, [socket, isSpectator]);
+  }, [socket, isSpectator, submittingPlacement]);
 
   // SB-1: lightweight client mirror of the server buffer rule — reject early
   // on clicks that the engine would reject anyway (UX is instant, not ack).
@@ -265,13 +300,12 @@ export default function SeaBattleContainer({
   }, [socket, draftShips, selectedId, orientation, isSpectator]);
 
   const confirmPlacement = useCallback(() => {
-    if (isSpectator || draftShips.length !== 5) return;
+    if (isSpectator || draftShips.length !== 5 || submittingPlacement) return;
+    setSubmittingPlacement(true);
     socket.emit('game:action', { type: 'placeShips', payload: { ships: draftShips.map(({ cells }) => ({ cells })) } });
-    setDraftShips([]);
-    setSelectedId(null);
     setSetupHint('');
     setMessage('Menempatkan kapal...');
-  }, [socket, draftShips, isSpectator]);
+  }, [socket, draftShips, isSpectator, submittingPlacement]);
 
   const resetDraft = useCallback(() => {
     setDraftShips([]);
@@ -288,6 +322,22 @@ export default function SeaBattleContainer({
     socket.emit('game:action', { type: 'fire', payload: { row, col } });
   }, [socket, gameState, isSpectator]);
 
+  const myGrid = useMemo(() => gameState?.myGrid ?? [], [gameState?.myGrid]);
+  const isSetup = gameState?.phase === 'setup';
+  // P2-7: O(1) lookup via Set<"r,c"> memoized on grid/draft changes.
+  const previewGrid = useMemo(() => {
+    if (isSpectator || !isSetup || draftShips.length === 0) return myGrid;
+    const occupied = new Set<string>();
+    for (const d of draftShips) {
+      for (const [r, c] of d.cells) {
+        occupied.add(`${r},${c}`);
+      }
+    }
+    return myGrid.map((row, r) =>
+      row.map((cell, c) => (occupied.has(`${r},${c}`) ? 'S' : cell)),
+    );
+  }, [isSpectator, isSetup, draftShips, myGrid]);
+
   if (!gameState) {
     return (
       <div className="flex items-center justify-center h-64">
@@ -296,12 +346,10 @@ export default function SeaBattleContainer({
     );
   }
 
-  const myGrid = gameState.myGrid ?? [];
   const enemyGrid = gameState.enemyGrid ?? [];
   const myShips = gameState.myShips ?? [];
 
   const isMyTurn = !isSpectator && !!gameState.currentTurn && gameState.currentTurn === myId;
-  const isSetup = gameState.phase === 'setup';
   const isOver = gameState.phase === 'finished';
 
   const p1 = players.find((p) => p.id === gameState.player1Id);
@@ -325,9 +373,6 @@ export default function SeaBattleContainer({
   // SB-1 + P1-8: keep own board interactive throughout setup until confirmed
   // so players can still click their 5th placed ship to pick it up and move it.
   const isDrafting = !isSpectator && isSetup && !myShipsPlaced;
-  const previewGrid = !isSpectator && isSetup && draftShips.length > 0
-    ? myGrid.map((row, r) => row.map((cell, c) => draftShips.some((d) => d.cells.some(([dr, dc]) => dr === r && dc === c)) ? 'S' : cell))
-    : myGrid;
 
   const statusBannerText = isOver
     ? isSpectator
@@ -389,12 +434,12 @@ export default function SeaBattleContainer({
                 <Button onClick={() => setOrientation((o) => (o === 'H' ? 'V' : 'H'))} variant="secondary">
                   🔄 Putar: {orientation === 'H' ? 'Horizontal' : 'Vertikal'}
                 </Button>
-                <Button onClick={resetDraft} variant="ghost" disabled={draftShips.length === 0}>
+                <Button onClick={resetDraft} variant="ghost" disabled={draftShips.length === 0 || submittingPlacement}>
                   ↩️ Atur Ulang
                 </Button>
-                <Button onClick={autoPlace}>🎲 Acak</Button>
-                <Button onClick={confirmPlacement} disabled={draftShips.length !== 5}>
-                  ✅ Konfirmasi ({draftShips.length}/5)
+                <Button onClick={autoPlace} disabled={submittingPlacement}>🎲 Acak</Button>
+                <Button onClick={confirmPlacement} disabled={draftShips.length !== 5 || submittingPlacement}>
+                  {submittingPlacement ? '⏳ Menempatkan...' : `✅ Konfirmasi (${draftShips.length}/5)`}
                 </Button>
               </div>
               {setupHint && (

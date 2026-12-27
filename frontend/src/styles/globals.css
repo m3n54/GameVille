@@ -11,3 +11,29 @@ body {
 * {
   box-sizing: border-box;
 }
+
+@keyframes pawn-bob {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes pawn-walk {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-2px);
+  }
+}
+
+.animate-pawn-bob {
+  animation: pawn-bob 1.6s ease-in-out infinite;
+}
+
+.animate-pawn-walk {
+  animation: pawn-walk 0.32s ease-in-out infinite;
+}

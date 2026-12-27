@@ -50,13 +50,24 @@ export default function SnakesLaddersContainer({
   players: roomPlayers = [],
 }: Props) {
   const [gameState, setGameState] = useState<SnakesLaddersState | null>(initial);
+
+  // Hydrate if initial prop arrives after first mount while gameState is still empty
+  useEffect(() => {
+    if (initial && !gameState) {
+      setGameState(initial);
+    }
+  }, [initial, gameState]);
   const [rolling, setRolling] = useState(false);
   const [message, setMessage] = useState('');
   const [glow, setGlow] = useState<{ tile: number; kind: 'snake' | 'ladder' } | null>(null);
-  // Per-player animation segments, indexed by socket id. Reset on each new dice roll
-  // for the rolling player; other players keep their previous segments until their
-  // own diceResult arrives.
-  const [segments, setSegments] = useState<Record<string, Segment[] | undefined>>({});
+  // Per-player animation segments, indexed by player id and tagged with a
+  // monotonic nonce so same-tile bounces still animate and stale segments are
+  // cleared on completion and never replayed.
+  const [segments, setSegments] = useState<
+    Record<string, { nonce: number; segments: Segment[] } | undefined>
+  >({});
+  const segmentNonceRef = useRef(0);
+  const activeAnimNonceRef = useRef<number | null>(null);
   const glowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Guard against win SFX replay on tab remount (isMyWin is true on first render
   // after refresh of a finished game; we want it to fire once per actual win).
@@ -124,18 +135,24 @@ export default function SnakesLaddersContainer({
           typeof action.fromPosition === 'number'
             ? action.fromPosition
             : (playersRef.current ?? []).find((p) => p.id === action.playerId)?.position ?? 0;
+        const nextNonce = ++segmentNonceRef.current;
+        activeAnimNonceRef.current = nextNonce;
         setSegments((prev) => ({
           ...prev,
-          [action.playerId]: buildSegments(
-            from,
-            action.newPosition,
-            action.snakeHit,
-            action.ladderHit,
-            action.value,
-          ),
+          [action.playerId]: {
+            nonce: nextNonce,
+            segments: buildSegments(
+              from,
+              action.newPosition,
+              action.snakeHit,
+              action.ladderHit,
+              action.value,
+            ),
+          },
         }));
         if (animTimerRef.current) clearTimeout(animTimerRef.current);
         setAnimating(true);
+        // Safety fallback in case Board2D onComplete never fires (e.g., player removed mid-flight)
         animTimerRef.current = setTimeout(() => { setAnimating(false); animTimerRef.current = null; }, SLIDE_MAX_MS);
         if (glowTimerRef.current) clearTimeout(glowTimerRef.current);
         glowTimerRef.current = setTimeout(() => setGlow(null), SLIDE_MAX_MS);
@@ -203,14 +220,17 @@ export default function SnakesLaddersContainer({
   const currentPlayer = players[safeCurrentTurn] ?? null;
   const isMyTurn = !!currentPlayer && currentPlayer.id === myId;
 
-  // Memoize the arrays so Board2D's useMemo on (snakes, ladders) stays stable across renders.
+  // Stabilize snakes & ladders references by serialized key so memo(Board2D)
+  // is not defeated when server broadcasts fresh arrays on every dice roll.
+  const snakesKey = gameState?.snakes ? JSON.stringify(gameState.snakes) : '';
   const snakes = useMemo<[number, number][]>(
-    () => gameState?.snakes ?? [],
-    [gameState?.snakes],
+    () => (snakesKey ? (JSON.parse(snakesKey) as [number, number][]) : []),
+    [snakesKey],
   );
+  const laddersKey = gameState?.ladders ? JSON.stringify(gameState.ladders) : '';
   const ladders = useMemo<[number, number][]>(
-    () => gameState?.ladders ?? [],
-    [gameState?.ladders],
+    () => (laddersKey ? (JSON.parse(laddersKey) as [number, number][]) : []),
+    [laddersKey],
   );
 
   const boardPlayers = useMemo(
@@ -218,10 +238,31 @@ export default function SnakesLaddersContainer({
       id: p.id,
       position: p.position,
       color: p.color,
-      segments: segments[p.id],
+      segments: segments[p.id]?.segments,
+      segmentNonce: segments[p.id]?.nonce,
     })),
     [players, segments],
   );
+
+  // P2-6: clear completed segments and release animating immediately when
+  // Board2D finishes a pawn's traversal (animTimerRef remains as safety fallback).
+  const handleAnimComplete = useCallback((playerId: string, completedNonce?: number) => {
+    setSegments((prev) => {
+      const entry = prev[playerId];
+      if (!entry) return prev;
+      if (completedNonce !== undefined && entry.nonce !== completedNonce) return prev;
+      const next = { ...prev };
+      delete next[playerId];
+      return next;
+    });
+    if (completedNonce === undefined || completedNonce === activeAnimNonceRef.current) {
+      if (animTimerRef.current) {
+        clearTimeout(animTimerRef.current);
+        animTimerRef.current = null;
+      }
+      setAnimating(false);
+    }
+  }, []);
 
   // Per-tile SFX — fired by usePawnAnim on every hop boundary. We only
   // dispatch the per-hop 'hop' SFX for the rolling player; world SFX
@@ -293,8 +334,8 @@ export default function SnakesLaddersContainer({
         players={boardPlayers}
         snakes={snakes}
         ladders={ladders}
-        currentTurn={safeCurrentTurn}
         glowTile={glow}
+        onComplete={handleAnimComplete}
         onTileEnter={handleTileEnter}
       />
 

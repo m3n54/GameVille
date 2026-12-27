@@ -48,26 +48,31 @@ export default function MinesweeperContainer({
   const [view, setView] = useState<MinesweeperView | null>(
     initial as MinesweeperView | null,
   );
+
+  // Hydrate if initial prop arrives after first mount while view is still empty
+  useEffect(() => {
+    if (initial && !view) {
+      setView(initial);
+    }
+  }, [initial, view]);
   const [message, setMessage] = useState('');
   // L-5: prefer the stable prop; the socket.id fallback keeps the container
   // usable standalone (only valid until the first reconnect swaps the id).
   // socket.id is `string | undefined` in socket.io-client 4.8 — normalize to
   // null so it fits the `string | null` identity shape used by useGameTurn.
   const myId = myIdProp ?? socket.id ?? null;
-  // C7: useGameTurn owns the listener + state — single source of truth across games.
-  const { isMyTurn: isMyTurnFromEvents } = useGameTurn(socket, myId);
-  // T1 (audit H4): after a mid-game recovery the server replays a SNAPSHOT
-  // only — no 'turn' event fires until somebody acts, and nobody can act while
-  // every UI thinks it's not their turn. The view now carries playerOrder
-  // (ids are already public), so derive the turn from the snapshot like the
-  // Hangman backstop does. Either signal saying "your turn" is enough.
-  const turnFromView =
-    view != null &&
-    Array.isArray(view.playerOrder) &&
-    view.playerOrder[view.currentTurn] === myId;
-  const isMyTurn = isMyTurnFromEvents || turnFromView;
+  // C7: useGameTurn owns the event-stream fallback when playerOrder is absent.
+  const { currentPlayerId } = useGameTurn(socket, myId);
+  // P2-8: when view.playerOrder is present, derive active turn authoritatively
+  // from state so controls cannot remain unlocked between game:state and turn.
+  const activeTurnId =
+    view != null && Array.isArray(view.playerOrder)
+      ? (view.playerOrder[view.currentTurn] ?? null)
+      : currentPlayerId;
+  const isMyTurn = activeTurnId != null && activeTurnId === myId;
   const [difficulty, setDifficulty] = useState<MinesweeperDifficulty>('sedang');
   const [mode, setMode] = useState<MinesweeperMode>('santai');
+  const [submittingConfig, setSubmittingConfig] = useState(false);
   // Bomb-count config (Step 3): 3-button segmented + conditional inputs.
   const [bombMode, setBombMode] = useState<'fixed' | 'random' | 'custom'>('fixed');
   const [bombRange, setBombRange] = useState<{ min: number; max: number }>({ min: 9, max: 30 });
@@ -170,11 +175,31 @@ export default function MinesweeperContainer({
   );
 
   const handleConfig = useCallback(() => {
+    if (submittingConfig) return;
+    setSubmittingConfig(true);
     sendAction({
       type: 'config',
       payload: { difficulty, mode, bombMode, bombRange, customBombCount },
     });
-  }, [sendAction, difficulty, mode, bombMode, bombRange, customBombCount]);
+  }, [sendAction, difficulty, mode, bombMode, bombRange, customBombCount, submittingConfig]);
+
+  // Reset config submit lock when phase leaves config or server rejects config
+  useEffect(() => {
+    if (view?.phase && view.phase !== 'config') {
+      setSubmittingConfig(false);
+    }
+  }, [view?.phase]);
+
+  useEffect(() => {
+    if (!socket) return;
+    const handleRoomError = () => {
+      setSubmittingConfig(false);
+    };
+    socket.on('room:error', handleRoomError);
+    return () => {
+      socket.off('room:error', handleRoomError);
+    };
+  }, [socket]);
 
   // Steps 4-5: tap-to-choose modal handlers.
   // Grid calls onCellTap for any left-click on a non-revealed cell while
@@ -342,12 +367,14 @@ export default function MinesweeperContainer({
         </div>
 
         <motion.button
-          whileHover={{ scale: 1.03 }}
-          whileTap={{ scale: 0.97 }}
+          type="button"
+          whileHover={!submittingConfig ? { scale: 1.03 } : {}}
+          whileTap={!submittingConfig ? { scale: 0.97 } : {}}
           onClick={handleConfig}
-          className="w-full bg-primary text-white font-bold py-3 rounded-xl shadow-soft"
+          disabled={submittingConfig}
+          className="w-full bg-pink-500 text-white font-bold py-3 rounded-xl shadow-soft disabled:bg-pink-200 disabled:text-gray-800 disabled:cursor-not-allowed"
         >
-          Mulai Papan
+          {submittingConfig ? '⏳ Menyiapkan papan...' : 'Mulai Papan'}
         </motion.button>
       </div>
     );
@@ -357,7 +384,7 @@ export default function MinesweeperContainer({
   // snapshot-derived backstop) — it is needed by the callbacks below, which
   // are defined before the config early-return.
   const isOver = view.winner != null;
-  const activePlayerId = view.playerOrder?.[view.currentTurn];
+  const activePlayerId = activeTurnId;
   const activePlayer = players.find((p) => p.id === activePlayerId);
 
   return (

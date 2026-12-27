@@ -37,11 +37,19 @@ export default function HangmanContainer({
   const [gameState, setGameState] = useState<RuntimeHangmanState | null>(
     initial as RuntimeHangmanState | null,
   );
+
+  // Hydrate if initial prop arrives after first mount while gameState is still empty
+  useEffect(() => {
+    if (initial && !gameState) {
+      setGameState(initial as RuntimeHangmanState);
+    }
+  }, [initial, gameState]);
   const [message, setMessage] = useState('');
   const [flashLetter, setFlashLetter] = useState<{ letter: string; ok: boolean } | null>(null);
-  // Server state projection has no playerOrder — track whose turn via events
+  // Fallback turn tracker when server state omits playerOrder
   const [currentPlayerId, setCurrentPlayerId] = useState<string | null>(null);
   const [language, setLanguage] = useState<Lang>('id');
+  const [submittingConfig, setSubmittingConfig] = useState(false);
   // H6: tracked timers so unmount clears them (no setState-on-unmount warnings).
   const timersRef = useRef<Set<number>>(new Set());
   const playersRef = useRef<Player[]>(players);
@@ -64,8 +72,28 @@ export default function HangmanContainer({
   }, []);
 
   const sendConfig = useCallback(() => {
+    if (submittingConfig) return;
+    setSubmittingConfig(true);
     socket.emit('game:action', { type: 'config', payload: { language } });
-  }, [socket, language]);
+  }, [socket, language, submittingConfig]);
+
+  // Reset config submit lock once phase leaves config or server rejects it
+  useEffect(() => {
+    if (gameState?.phase && gameState.phase !== 'config') {
+      setSubmittingConfig(false);
+    }
+  }, [gameState?.phase]);
+
+  useEffect(() => {
+    if (!socket) return;
+    const handleRoomError = () => {
+      setSubmittingConfig(false);
+    };
+    socket.on('room:error', handleRoomError);
+    return () => {
+      socket.off('room:error', handleRoomError);
+    };
+  }, [socket]);
 
   // Sync server state
   useEffect(() => {
@@ -139,12 +167,22 @@ export default function HangmanContainer({
     [socket, gameState],
   );
 
-  const turnFromState =
-    gameState != null &&
-    Array.isArray(gameState.playerOrder) &&
-    gameState.playerOrder[gameState.currentTurn] === myId;
-  const isMyTurn =
-    (currentPlayerId != null && currentPlayerId === myId) || turnFromState;
+  // P2-8: derive active turn authoritatively from state.playerOrder when present,
+  // falling back to currentPlayerId only when playerOrder is absent.
+  const activeTurnId =
+    gameState != null && Array.isArray(gameState.playerOrder)
+      ? (gameState.playerOrder[gameState.currentTurn] ?? null)
+      : currentPlayerId;
+  const isMyTurn = activeTurnId != null && activeTurnId === myId;
+
+  // P2-8: keep latest gameState/isMyTurn/guessLetter in refs so the window
+  // keydown listener stays stable across guesses.
+  const gameStateRef = useRef(gameState);
+  gameStateRef.current = gameState;
+  const isMyTurnRef = useRef(isMyTurn);
+  isMyTurnRef.current = isMyTurn;
+  const guessLetterRef = useRef(guessLetter);
+  guessLetterRef.current = guessLetter;
 
   // Keyboard support — gated on the same turn/game-over checks as the buttons,
   // and ignores modifier shortcuts or typing inside ChatBox/inputs (P1-9).
@@ -155,17 +193,18 @@ export default function HangmanContainer({
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
       }
-      if (!gameState || (gameState.phase ?? 'config') === 'config') return;
-      if (gameState.winner != null) return;
-      if (!isMyTurn) return;
+      const latestState = gameStateRef.current;
+      if (!latestState || (latestState.phase ?? 'config') === 'config') return;
+      if (latestState.winner != null) return;
+      if (!isMyTurnRef.current) return;
       const key = e.key.toUpperCase();
       if (ALPHABET.includes(key)) {
-        guessLetter(key);
+        guessLetterRef.current(key);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [gameState, guessLetter, isMyTurn]);
+  }, []);
 
   // Config phase — host belum pilih bahasa
   if (
@@ -213,12 +252,14 @@ export default function HangmanContainer({
         </div>
 
         <motion.button
-          whileHover={{ scale: 1.03 }}
-          whileTap={{ scale: 0.97 }}
+          type="button"
+          whileHover={!submittingConfig ? { scale: 1.03 } : {}}
+          whileTap={!submittingConfig ? { scale: 0.97 } : {}}
           onClick={sendConfig}
-          className="w-full bg-primary text-white font-bold py-3 rounded-xl shadow-soft"
+          disabled={submittingConfig}
+          className="w-full bg-pink-500 text-white font-bold py-3 rounded-xl shadow-soft disabled:bg-pink-200 disabled:text-gray-800 disabled:cursor-not-allowed"
         >
-          Mulai Main
+          {submittingConfig ? '⏳ Memulai...' : 'Mulai Main'}
         </motion.button>
       </div>
     );
@@ -228,7 +269,7 @@ export default function HangmanContainer({
   const guessedLetters = gameState.guessedLetters || [];
   const correctLetters = gameState.correctLetters || [];
   const word = gameState.word;
-  const activeTurnPlayerId = currentPlayerId ?? gameState.playerOrder?.[gameState.currentTurn];
+  const activeTurnPlayerId = activeTurnId;
   const activeTurnPlayer = players.find((p) => p.id === activeTurnPlayerId);
 
   return (

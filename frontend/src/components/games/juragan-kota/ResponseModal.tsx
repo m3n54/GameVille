@@ -1,14 +1,17 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { Socket } from 'socket.io-client';
 import { motion } from 'framer-motion';
 import type {
+  ClientToServerEvents,
   DistrictColor,
   GameAction,
   JuraganCard,
   JuraganPendingAction,
   JuraganPlayerView,
   Player,
+  ServerToClientEvents,
 } from '@/types';
 import Button from '@/components/ui/Button';
 import { formatPlayerLabel } from '@/lib/turnUtils';
@@ -16,6 +19,7 @@ import GameCard from './GameCard';
 import { DISTRICT_META, isDistrictComplete } from './cardMeta';
 
 export interface ResponseModalProps {
+  socket?: Socket<ServerToClientEvents, ClientToServerEvents> | null;
   pendingAction: JuraganPendingAction;
   myPlayer: JuraganPlayerView;
   allPlayersView: readonly JuraganPlayerView[];
@@ -73,6 +77,7 @@ function pickAutoPaymentIds(
 }
 
 export default function ResponseModal({
+  socket,
   pendingAction,
   myPlayer,
   allPlayersView,
@@ -99,6 +104,11 @@ export default function ResponseModal({
     }
     return list;
   }, [myPlayer.properties]);
+
+  const sortedBank = useMemo(
+    () => [...myPlayer.bank].sort((a, b) => a.value - b.value),
+    [myPlayer.bank],
+  );
 
   const allAssetMap = useMemo(() => {
     const map = new Map<string, JuraganCard>();
@@ -145,14 +155,34 @@ export default function ResponseModal({
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     computeInitialSelection(),
   );
+  const [submitting, setSubmitting] = useState(false);
 
-  // Reset selected payment cards when the pending action transitions
+  // Reset selected payment cards & submit lock when the pending action transitions
   const prevPendingKeyRef = useRef(pendingKey);
   useEffect(() => {
     if (prevPendingKeyRef.current === pendingKey) return;
     prevPendingKeyRef.current = pendingKey;
     setSelectedIds(initialSelectionRef.current());
+    setSubmitting(false);
   }, [pendingKey]);
+
+  // Release submit lock if server rejects the response with room:error
+  useEffect(() => {
+    if (!socket) return;
+    const handleRoomError = () => {
+      setSubmitting(false);
+    };
+    socket.on('room:error', handleRoomError);
+    return () => {
+      socket.off('room:error', handleRoomError);
+    };
+  }, [socket]);
+
+  const emitResponse = (action: GameAction) => {
+    if (submitting) return;
+    setSubmitting(true);
+    onEmitAction(action);
+  };
 
   // Prune any selected IDs that are no longer owned
   const validSelectedIds = useMemo(
@@ -227,7 +257,8 @@ export default function ResponseModal({
           <div className="space-y-2.5">
             <Button
               variant="secondary"
-              onClick={() => onEmitAction({ type: 'jk:respondAccept' })}
+              disabled={submitting}
+              onClick={() => emitResponse({ type: 'jk:respondAccept' })}
               className="w-full"
             >
               {isOddDepth ? '✅ Terima (Aksi Dibatalkan)' : '✅ Terima'}
@@ -236,7 +267,8 @@ export default function ResponseModal({
             {hasTolak && (
               <Button
                 variant="primary"
-                onClick={() => onEmitAction({ type: 'jk:respondTolak' })}
+                disabled={submitting}
+                onClick={() => emitResponse({ type: 'jk:respondTolak' })}
                 className="w-full"
               >
                 ⚔️ Balas Tolak Mentah!
@@ -364,9 +396,7 @@ export default function ResponseModal({
                   <p className="text-xs text-cute-muted font-semibold">Bank kosong</p>
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    {[...myPlayer.bank]
-                      .sort((a, b) => a.value - b.value)
-                      .map((card) => {
+                    {sortedBank.map((card) => {
                         const isSelected = selectedSet.has(card.id);
                         return (
                           <button
@@ -422,9 +452,9 @@ export default function ResponseModal({
           {/* Action buttons */}
           <div className="flex flex-col sm:flex-row gap-2.5 pt-2 border-t border-pink-100">
             <Button
-              disabled={!canPay}
+              disabled={!canPay || submitting}
               onClick={() =>
-                onEmitAction({
+                emitResponse({
                   type: 'jk:respondPay',
                   payload: { cardIds: validSelectedIds },
                 })
@@ -437,7 +467,8 @@ export default function ResponseModal({
             {hasTolak && (
               <Button
                 variant="secondary"
-                onClick={() => onEmitAction({ type: 'jk:respondTolak' })}
+                disabled={submitting}
+                onClick={() => emitResponse({ type: 'jk:respondTolak' })}
                 className="flex-1"
               >
                 🛡️ Tolak Mentah!
@@ -569,7 +600,8 @@ export default function ResponseModal({
         <div className="flex flex-col sm:flex-row gap-2.5 pt-2 border-t border-pink-100">
           <Button
             variant={hasTolak ? 'secondary' : 'primary'}
-            onClick={() => onEmitAction({ type: 'jk:respondAccept' })}
+            disabled={submitting}
+            onClick={() => emitResponse({ type: 'jk:respondAccept' })}
             className="flex-1"
           >
             ✅ Terima
@@ -577,7 +609,8 @@ export default function ResponseModal({
           {hasTolak && (
             <Button
               variant="primary"
-              onClick={() => onEmitAction({ type: 'jk:respondTolak' })}
+              disabled={submitting}
+              onClick={() => emitResponse({ type: 'jk:respondTolak' })}
               className="flex-1"
             >
               🛡️ Tolak Mentah!

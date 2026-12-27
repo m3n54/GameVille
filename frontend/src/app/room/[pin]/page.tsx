@@ -20,11 +20,30 @@ import dynamic from 'next/dynamic';
 import JoinRoom from '@/components/lobby/JoinRoom';
 import type { GameType, SnakesLaddersState, HangmanState, SeaBattlePlayerView, MinesweeperView, JuraganKotaView } from '@/types';
 
-const SnakesLaddersContainer = dynamic(() => import('@/components/games/snakes-ladders/SnakesLaddersContainer'));
-const HangmanContainer = dynamic(() => import('@/components/games/hangman/HangmanContainer'));
-const SeaBattleContainer = dynamic(() => import('@/components/games/sea-battle/SeaBattleContainer'));
-const MinesweeperContainer = dynamic(() => import('@/components/games/minesweeper/MinesweeperContainer'));
-const JuraganKotaContainer = dynamic(() => import('@/components/games/juragan-kota/JuraganKotaContainer'));
+const GameLoadingFallback = () => (
+  <div className="p-8 text-center text-cute-muted font-bold">Memuat permainan...</div>
+);
+
+const SnakesLaddersContainer = dynamic(
+  () => import('@/components/games/snakes-ladders/SnakesLaddersContainer'),
+  { loading: GameLoadingFallback },
+);
+const HangmanContainer = dynamic(
+  () => import('@/components/games/hangman/HangmanContainer'),
+  { loading: GameLoadingFallback },
+);
+const SeaBattleContainer = dynamic(
+  () => import('@/components/games/sea-battle/SeaBattleContainer'),
+  { loading: GameLoadingFallback },
+);
+const MinesweeperContainer = dynamic(
+  () => import('@/components/games/minesweeper/MinesweeperContainer'),
+  { loading: GameLoadingFallback },
+);
+const JuraganKotaContainer = dynamic(
+  () => import('@/components/games/juragan-kota/JuraganKotaContainer'),
+  { loading: GameLoadingFallback },
+);
 
 function RoomPageContent() {
   const params = useParams();
@@ -82,7 +101,10 @@ function RoomPageContent() {
   // H5: guard against the mount-sync effect and the reconnect effect both
   // calling `syncRoom`/`spectateRoom` in the same tick.
   const isSyncingRef = useRef(false);
+  const leavingRoomRef = useRef(false);
   const leavingSpectateRef = useRef(false);
+  const roomMatchesPin = Boolean(room && room.pin === pin);
+  const prevRoomStateRef = useRef(roomMatchesPin ? room?.state : undefined);
   const mountedRef = useRef(true);
   const spectateEndedReasonRef = useRef(spectateEndedReason);
   spectateEndedReasonRef.current = spectateEndedReason;
@@ -136,12 +158,14 @@ function RoomPageContent() {
   }, [pin, spectateRoom, leaveSpectate]);
 
   const runPlayerSync = useCallback(() => {
-    if (isSyncingRef.current) return;
+    if (isSyncingRef.current || leavingRoomRef.current) return;
     isSyncingRef.current = true;
     syncRoom(
       pin,
       (state, turnMeta) => {
+        if (!mountedRef.current || leavingRoomRef.current) return;
         if (state != null) {
+          hasHydratedStateRef.current = true;
           if (turnMeta) hasHydratedTurnRef.current = true;
           setGameState(state);
           setSyncTurnMeta(turnMeta ?? null);
@@ -150,6 +174,7 @@ function RoomPageContent() {
       },
       (ok) => {
         isSyncingRef.current = false;
+        if (!mountedRef.current || leavingRoomRef.current) return;
         if (ok) everHadRoomRef.current = true;
       },
     );
@@ -158,7 +183,7 @@ function RoomPageContent() {
   // After navigation the component is fresh — ask the server for room state
   // (or join as a spectator when ?spectate=1 is present).
   useEffect(() => {
-    if (!socket || !connected || leavingSpectateRef.current) return;
+    if (!socket || !connected || leavingSpectateRef.current || leavingRoomRef.current) return;
     if (room && room.pin === pin) {
       if (!wantsSpectate || isSpectator || myId) return;
     }
@@ -186,25 +211,29 @@ function RoomPageContent() {
   // we're not a member of this PIN. Show the join form pre-filled with the PIN.
   // Skip when entering via ?spectate=1.
   useEffect(() => {
-    if (room) everHadRoomRef.current = true;
-  }, [room]);
+    if (roomMatchesPin) everHadRoomRef.current = true;
+  }, [roomMatchesPin]);
   useEffect(() => {
-    if (!connected || wantsSpectate) {
+    if (!connected || wantsSpectate || roomMatchesPin) {
       setShowJoinForm(false);
       return;
     }
     if (everHadRoomRef.current) return;
     const t = window.setTimeout(() => {
-      if (!room && !myId) setShowJoinForm(true);
+      if (!roomMatchesPin) setShowJoinForm(true);
     }, 1500);
     return () => window.clearTimeout(t);
-  }, [connected, wantsSpectate, room, myId]);
+  }, [connected, wantsSpectate, roomMatchesPin]);
 
   // FE-F2: on reconnect the server sees us as a brand-new connection with a new
   // socket.id. Re-sync immediately so membership + game state are restored.
   useEffect(() => {
+    if (!connected) {
+      setIsRematching(false);
+    }
     if (!prevConnected.current && connected && socket) {
-      if (leavingSpectateRef.current) {
+      setIsRematching(false);
+      if (leavingSpectateRef.current || leavingRoomRef.current) {
         prevConnected.current = connected;
         return;
       }
@@ -300,6 +329,28 @@ function RoomPageContent() {
     }
   }, [error, isRematching]);
 
+  // P0-3: keep all clients synchronized when the server transitions a room
+  // FROM playing/finished back TO 'waiting' (via host room:returnToLobby or post-game exit).
+  // Checking the transition prevents undoing game:started before room:state arrives.
+  const currentRoomState = roomMatchesPin ? room?.state : undefined;
+  useEffect(() => {
+    const prevState = prevRoomStateRef.current;
+    prevRoomStateRef.current = currentRoomState;
+    if (
+      (prevState === 'finished' || prevState === 'playing') &&
+      currentRoomState === 'waiting' &&
+      (gameActive || gameWinner != null)
+    ) {
+      hasHydratedStateRef.current = false;
+      hasHydratedTurnRef.current = false;
+      setGameActive(false);
+      setGameWinner(null);
+      setGameState(null);
+      setSyncTurnMeta(null);
+      setIsRematching(false);
+    }
+  }, [currentRoomState, gameActive, gameWinner]);
+
   const isHost = !isSpectator && (players.find(p => p.id === myId)?.isHost ?? false);
   // P1-15: match server's canStartGame — host is exempt from toggling ready.
   const allReady = players.length >= 2 && players.every(p => p.isReady || p.isHost);
@@ -307,6 +358,7 @@ function RoomPageContent() {
   const myNickname = me?.nickname ?? '';
 
   const handleLeave = useCallback(() => {
+    leavingRoomRef.current = true;
     everHadRoomRef.current = false;
     hasHydratedStateRef.current = false;
     hasHydratedTurnRef.current = false;
@@ -315,7 +367,8 @@ function RoomPageContent() {
     setSyncTurnMeta(null);
     setGameWinner(null);
     leaveRoom();
-  }, [leaveRoom]);
+    router.push('/');
+  }, [leaveRoom, router]);
 
   const handleLeaveSpectate = useCallback(() => {
     leavingSpectateRef.current = true;
@@ -344,7 +397,8 @@ function RoomPageContent() {
   if (spectateEndedReason || (wantsSpectate && spectateJoinError)) {
     const reason = spectateEndedReason ?? spectateJoinError ?? 'Sesi menonton telah berakhir.';
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center p-4">
+      <main className="min-h-screen flex flex-col items-center justify-center p-4">
+        <h1 className="sr-only">Mode Penonton Berakhir</h1>
         <ConnectionStatus reconnecting={reconnecting} />
         <Card title="👁️ Mode Penonton Berakhir" className="max-w-md w-full flex-none text-center">
           <p className="text-cute-muted mb-6">{reason}</p>
@@ -352,15 +406,16 @@ function RoomPageContent() {
             ← Kembali ke Beranda
           </Button>
         </Card>
-      </div>
+      </main>
     );
   }
 
-  if (!connected || !room || (!isSpectator && !myId)) {
+  if (!connected || !roomMatchesPin || !room || (!isSpectator && !myId)) {
     // F9: paste-URL flow — show the join form instead of redirecting away.
     if (showJoinForm) {
       return (
-        <div className="min-h-screen flex flex-col items-center justify-center p-4">
+        <main className="min-h-screen flex flex-col items-center justify-center p-4">
+          <h1 className="sr-only">Masuk Ruang {pin}</h1>
           <ConnectionStatus reconnecting={reconnecting} />
           <Card title={`🔗 Masuk Ruang ${pin}`} className="max-w-md w-full flex-none">
             <JoinRoom
@@ -370,18 +425,19 @@ function RoomPageContent() {
               submitting={submitting}
             />
           </Card>
-        </div>
+        </main>
       );
     }
     return (
-      <div className="min-h-screen">
+      <main className="min-h-screen">
+        <h1 className="sr-only">Menghubungkan ke Ruang {pin}</h1>
         <ConnectionStatus reconnecting={reconnecting} />
         <div className="flex items-center justify-center" style={{ minHeight: '80vh' }}>
           <p className="text-cute-muted text-xl">
             {wantsSpectate ? 'Menghubungkan sebagai penonton...' : 'Menghubungkan ke ruang...'}
           </p>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -412,7 +468,11 @@ function RoomPageContent() {
     return (
       <div className="min-h-screen p-4 flex flex-col lg:flex-row gap-4">
         <ConnectionStatus reconnecting={reconnecting} />
-        <div className="flex-1">
+        <main className="flex-1 min-w-0">
+          <h1 className="text-base font-extrabold text-cute-text mb-2 flex items-center gap-1.5">
+            <span aria-hidden="true">🎮</span>
+            <span>{room.name}</span>
+          </h1>
           {isSpectator ? (
             <div className="bg-blue-50 border border-secondary/40 rounded-cute shadow-soft px-4 py-2.5 mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-bold text-cute-text">
@@ -445,11 +505,11 @@ function RoomPageContent() {
             isGameOver={gameWinner != null}
           />
           <div key={gameSession}>{renderGame()}</div>
-        </div>
-        <div className="w-full lg:w-80 space-y-4">
+        </main>
+        <div className="w-full lg:w-80 lg:shrink-0 space-y-4">
           <GameErrorBanner message={error} onDismiss={clearError} />
           {!isSpectator && (
-            <ChatBox socket={socket!} myNickname={myNickname} myId={myId!} />
+            <ChatBox socket={socket!} myNickname={myNickname} myId={myId!} roomPin={pin} />
           )}
           <EmojiReactions socket={socket!} />
           {!isSpectator && (
@@ -515,25 +575,28 @@ function RoomPageContent() {
                     </div>
                   )}
                   {isHost ? (
-                    <Button
-                      onClick={() => {
-                        setIsRematching(true);
-                        rematchGame();
-                      }}
-                      disabled={isRematching}
-                      className="w-full"
-                    >
-                      {isRematching ? '⏳ Menyiapkan game...' : '🔁 Main Lagi'}
-                    </Button>
+                    <>
+                      <Button
+                        onClick={() => {
+                          clearError();
+                          setIsRematching(true);
+                          rematchGame();
+                        }}
+                        disabled={isRematching}
+                        className="w-full"
+                      >
+                        {isRematching ? '⏳ Menyiapkan game...' : '🔁 Main Lagi'}
+                      </Button>
+                      <Button variant="secondary" onClick={handleReturnToLobby} className="w-full">
+                        🔄 Kembali ke Lobby
+                      </Button>
+                    </>
                   ) : (
                     <div className="bg-cute-bg rounded-cute py-2.5 px-4 text-sm text-cute-muted flex items-center justify-center gap-2 animate-pulse">
                       <span>⏳</span>
                       <span>Menunggu host memulai ulang...</span>
                     </div>
                   )}
-                  <Button variant="secondary" onClick={handleReturnToLobby} className="w-full">
-                    🔄 Kembali ke Lobby
-                  </Button>
                   <Button variant="ghost" onClick={handleLeave} className="w-full">
                     🚪 Keluar Ruang
                   </Button>
@@ -549,7 +612,8 @@ function RoomPageContent() {
   // Defensive guard: a spectator should never see interactive lobby controls.
   if (isSpectator) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center p-4">
+      <main className="min-h-screen flex flex-col items-center justify-center p-4">
+        <h1 className="sr-only">Mode Penonton</h1>
         <ConnectionStatus reconnecting={reconnecting} />
         <Card title="👁️ Mode Penonton" className="max-w-md w-full flex-none text-center">
           <p className="text-cute-muted mb-6">Menunggu permainan dimulai atau selesai...</p>
@@ -557,12 +621,12 @@ function RoomPageContent() {
             ← Kembali ke Beranda
           </Button>
         </Card>
-      </div>
+      </main>
     );
   }
 
   return (
-    <div className="min-h-screen p-4 md:p-8">
+    <main className="min-h-screen p-4 md:p-8">
       <ConnectionStatus reconnecting={reconnecting} />
       <div className="max-w-4xl mx-auto pt-2 space-y-3">
         <GameErrorBanner message={error} onDismiss={clearError} />
@@ -672,12 +736,12 @@ function RoomPageContent() {
               </div>
             </Card>
 
-            <ChatBox socket={socket!} myNickname={myNickname} myId={myId!} />
+            <ChatBox socket={socket!} myNickname={myNickname} myId={myId!} roomPin={pin} />
             <EmojiReactions socket={socket!} />
           </div>
         </motion.div>
       </div>
-    </div>
+    </main>
   );
 }
 
@@ -685,9 +749,9 @@ export default function RoomPage() {
   return (
     <Suspense
       fallback={
-        <div className="min-h-screen flex items-center justify-center">
+        <main className="min-h-screen flex items-center justify-center">
           <p className="text-cute-muted text-xl">Menghubungkan ke ruang...</p>
-        </div>
+        </main>
       }
     >
       <RoomPageContent />

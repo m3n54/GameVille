@@ -1,6 +1,6 @@
 'use client';
 
-import { motion } from 'framer-motion';
+import { memo } from 'react';
 
 export type PawnPhase = 'idle' | 'walking' | 'sliding';
 
@@ -11,18 +11,17 @@ interface PawnSVGProps {
   phase?: PawnPhase; // animation phase from usePawnAnim — suppresses bob during slide
 }
 
-function bobForPhase(phase: PawnPhase | undefined, bounce: boolean): { y: number | number[] } {
-  if (!bounce) return { y: 0 };
-  if (phase === 'sliding') return { y: 0 };
-  if (phase === 'walking') return { y: [0, -2, 0] };
-  return { y: [0, -3, 0] };
-}
+function PawnSVG({ color, size = 44, bounce = true, phase = 'idle' }: PawnSVGProps) {
+  const animClass =
+    !bounce || phase === 'sliding'
+      ? ''
+      : phase === 'walking'
+        ? 'animate-pawn-walk'
+        : 'animate-pawn-bob';
 
-export default function PawnSVG({ color, size = 44, bounce = true, phase = 'idle' }: PawnSVGProps) {
   return (
-    <motion.div
-      animate={bobForPhase(phase, bounce)}
-      transition={{ duration: 1.6, repeat: Infinity, ease: 'easeInOut' }}
+    <div
+      className={`transition-transform duration-150 ${animClass}`}
       style={{ width: size, height: size }}
     >
       <svg viewBox="-1 -1 2 2" width={size} height={size}>
@@ -40,6 +39,8 @@ export default function PawnSVG({ color, size = 44, bounce = true, phase = 'idle
         <circle cx="-0.55" cy="0.15" r="0.12" fill="#FFB5C5" opacity="0.7" />
         <circle cx="0.55" cy="0.15" r="0.12" fill="#FFB5C5" opacity="0.7" />
       </svg>
-    </motion.div>
+    </div>
   );
 }
+
+export default memo(PawnSVG);

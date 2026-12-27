@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 
 // Classic 3×3 pip grid — pip size + spacing is opinionated big so the face
@@ -14,6 +14,34 @@ const PIP_POSITIONS: Record<number, [number, number][]> = {
   6: [[0, 0], [1, 0], [2, 0], [0, 2], [1, 2], [2, 2]],
 };
 
+const PIP_CELLS = [0, 1, 2, 3, 4, 5, 6, 7, 8] as const;
+
+const PIP_MASK: Record<number, boolean[]> = Object.fromEntries(
+  Object.entries(PIP_POSITIONS).map(([face, coords]) => {
+    const mask = Array<boolean>(9).fill(false);
+    for (const [r, c] of coords) {
+      mask[r * 3 + c] = true;
+    }
+    return [Number(face), mask];
+  }),
+);
+
+// Hoisted animation constants so Framer Motion doesn't allocate fresh objects every 80ms tick
+const CARD_ROLLING_ANIMATE = { rotate: [0, 8, -8, 10, -6, 0], scale: [1, 1.05, 1, 1.06, 1, 1] };
+const CARD_IDLE_ANIMATE = { rotate: 0, scale: 1 };
+const CARD_ROLLING_TRANSITION = { duration: 0.55, repeat: Infinity, ease: 'easeInOut' as const };
+const CARD_IDLE_TRANSITION = { duration: 0.22, ease: 'easeOut' as const };
+
+const FACE_LANDED_ANIMATE = { scale: [1, 1.18, 1], opacity: 1 };
+const FACE_IDLE_ANIMATE = { scale: 1, opacity: 1 };
+const FACE_LANDED_TRANSITION = { duration: 0.38, ease: 'easeOut' as const };
+const FACE_IDLE_TRANSITION = { duration: 0.18, ease: 'easeOut' as const };
+
+const BTN_HOVER = { scale: 1.08 };
+const BTN_TAP = { scale: 0.96 };
+const BTN_NONE = {};
+const BTN_TRANSITION = { type: 'spring' as const, stiffness: 300, damping: 20 };
+
 interface Dice2DProps {
   value: number | null;
   rolling: boolean;
@@ -21,7 +49,7 @@ interface Dice2DProps {
   disabled: boolean;
 }
 
-export default function Dice2D({ value, rolling, onRoll, disabled }: Dice2DProps): JSX.Element {
+function Dice2D({ value, rolling, onRoll, disabled }: Dice2DProps): JSX.Element {
   const [rollingFace, setRollingFace] = useState<number>(1);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [justLanded, setJustLanded] = useState(false);
@@ -55,36 +83,30 @@ export default function Dice2D({ value, rolling, onRoll, disabled }: Dice2DProps
 
   const face = rolling ? rollingFace : value;
   const faceAvailable = face != null && face >= 1 && face <= 6;
+  const pipMask = faceAvailable ? PIP_MASK[face] : undefined;
 
   return (
     <div className="flex flex-col items-center gap-3">
       {/* Card — shake while rolling; pop while just-landed */}
       <motion.div
-        animate={rolling ? { rotate: [0, 8, -8, 10, -6, 0], scale: [1, 1.05, 1, 1.06, 1, 1] } : { rotate: 0, scale: 1 }}
-        transition={rolling ? { duration: 0.55, repeat: Infinity, ease: 'easeInOut' } : { duration: 0.22, ease: 'easeOut' }}
+        animate={rolling ? CARD_ROLLING_ANIMATE : CARD_IDLE_ANIMATE}
+        transition={rolling ? CARD_ROLLING_TRANSITION : CARD_IDLE_TRANSITION}
         className={`relative w-36 h-36 rounded-3xl shadow-soft border-2 bg-white flex items-center justify-center overflow-hidden
           ${rolling ? 'border-primary' : faceAvailable ? 'border-primary' : 'border-gray-200'}`}
         aria-label={faceAvailable ? `Dadu ${rolling ? 'mengocok' : `menunjukkan ${face}`}` : 'Dadu siap'}
       >
         {faceAvailable && (
           <motion.div
-            key={face}
-            initial={rolling ? { scale: 0.92, opacity: 0.85 } : { scale: 0 }}
-            animate={{ scale: justLanded ? [1, 1.18, 1] : 1, opacity: 1 }}
-            transition={justLanded ? { duration: 0.38, ease: 'easeOut' } : { duration: 0.18, ease: 'easeOut' }}
+            animate={justLanded ? FACE_LANDED_ANIMATE : FACE_IDLE_ANIMATE}
+            transition={justLanded ? FACE_LANDED_TRANSITION : FACE_IDLE_TRANSITION}
             className="w-28 h-28 shrink-0"
           >
             <div className="grid grid-cols-3 grid-rows-3 gap-2 w-28 h-28 p-3">
-              {Array.from({ length: 9 }).map((_, idx) => {
-                const r = Math.floor(idx / 3);
-                const c = idx % 3;
-                const hasPip = (PIP_POSITIONS[face] ?? []).some(([pr, pc]) => pr === r && pc === c);
-                return (
-                  <div key={idx} className="flex items-center justify-center">
-                    {hasPip && <span className="block w-5 h-5 rounded-full bg-cute-text shadow-sm" />}
-                  </div>
-                );
-              })}
+              {PIP_CELLS.map((idx) => (
+                <div key={idx} className="flex items-center justify-center">
+                  {pipMask?.[idx] && <span className="block w-5 h-5 rounded-full bg-cute-text shadow-sm" />}
+                </div>
+              ))}
             </div>
           </motion.div>
         )}
@@ -102,16 +124,22 @@ export default function Dice2D({ value, rolling, onRoll, disabled }: Dice2DProps
       </motion.div>
 
       <motion.button
-        whileHover={!disabled ? { scale: 1.08 } : {}}
-        whileTap={!disabled ? { scale: 0.96 } : {}}
-        transition={{ type: 'spring', stiffness: 300, damping: 20 }}
+        type="button"
+        whileHover={!disabled ? BTN_HOVER : BTN_NONE}
+        whileTap={!disabled ? BTN_TAP : BTN_NONE}
+        transition={BTN_TRANSITION}
         onClick={() => { if (!disabled) onRoll(); }}
         disabled={disabled}
-        className={`px-6 py-3 bg-primary text-white font-bold rounded-button shadow-soft transition-all
-          ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-pink-400'}`}
+        className={`px-6 py-3 font-bold rounded-button transition-all ${
+          disabled
+            ? 'bg-pink-200 text-gray-800 cursor-not-allowed'
+            : 'bg-pink-500 text-white shadow-soft cursor-pointer hover:bg-pink-600'
+        }`}
       >
         🎲 Lempar Dadu!
       </motion.button>
     </div>
   );
 }
+
+export default memo(Dice2D);

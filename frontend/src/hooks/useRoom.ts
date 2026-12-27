@@ -44,6 +44,12 @@ function loadIdentity(): StoredIdentity | null {
   }
 }
 
+function clearSeatToken() {
+  const existing = loadIdentity();
+  if (!existing || !existing.seatToken) return;
+  saveIdentity({ nickname: existing.nickname, color: existing.color, emoji: existing.emoji });
+}
+
 interface UseRoomReturn {
   room: Room | null;
   players: Player[];
@@ -93,6 +99,9 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
 
   const myPlayerIdRef = useRef<string | null>(myId);
   myPlayerIdRef.current = myId;
+  // P2-10: monotonic epoch incremented on leaveRoom / leaveSpectate so any
+  // in-flight syncRoom / spectateRoom ack from before leaving is discarded.
+  const syncEpochRef = useRef(0);
 
   const resolveMyId = useCallback((updatedPlayers: Player[]): string | null => {
     if (!socket) return null;
@@ -115,10 +124,11 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
     };
     const onPlayerUpdate = (updatedPlayers: Player[]) => {
       setRoomStoreState((s) => {
+        // P0-2: never resurrect myId from an orphan player:update when room is null
+        // (e.g., right after an explicit leaveRoom() clears the store).
+        if (!s.room) return {};
         const nextMyId = s.isSpectator ? null : resolveMyId(updatedPlayers);
-        return s.room
-          ? { room: { ...s.room, players: updatedPlayers }, myId: nextMyId }
-          : { myId: nextMyId };
+        return { room: { ...s.room, players: updatedPlayers }, myId: nextMyId };
       });
     };
     const onSpectatorCount = (count: number) => {
@@ -161,7 +171,6 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   const createRoom = useCallback((name: string, nickname: string, color: string, emoji: string) => {
     if (!socket) return;
     const cleanNick = nickname.trim();
-    saveIdentity({ nickname: cleanNick, color, emoji });
     setRoomStoreState({
       error: null,
       submitting: true,
@@ -193,7 +202,6 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   const joinRoom = useCallback((pin: string, nickname: string, color: string, emoji: string) => {
     if (!socket) return;
     const cleanNick = nickname.trim();
-    saveIdentity({ nickname: cleanNick, color, emoji });
     setRoomStoreState({
       error: null,
       submitting: true,
@@ -232,12 +240,17 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
         onSettled?.(false);
         return;
       }
+      const epoch = syncEpochRef.current;
       const identity = loadIdentity();
       const nickname = identity?.nickname ?? undefined;
       const seatToken = identity?.seatToken ?? undefined;
       socket
         .timeout(10_000)
         .emit('room:sync', { pin, nickname, seatToken }, (err: Error | null, response?: SyncAck) => {
+          if (syncEpochRef.current !== epoch) {
+            onSettled?.(false);
+            return;
+          }
           if (!err && response?.ok && response.room) {
             setRoomStoreState({
               room: response.room,
@@ -262,7 +275,9 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   );
 
   const leaveRoom = useCallback(() => {
+    syncEpochRef.current += 1;
     socket?.emit('room:leave');
+    clearSeatToken();
     setRoomStoreState({
       room: null,
       myId: null,
@@ -342,10 +357,15 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
         onSettled?.(false, 'Koneksi belum siap');
         return;
       }
+      const epoch = syncEpochRef.current;
       setRoomStoreState({ error: null, spectateEndedReason: null });
       socket
         .timeout(10_000)
         .emit('room:spectate', { pin }, (err: Error | null, res?: SpectateAck) => {
+          if (syncEpochRef.current !== epoch) {
+            onSettled?.(false);
+            return;
+          }
           if (!err && res?.ok && res.room) {
             setRoomStoreState({
               room: res.room,
@@ -380,6 +400,7 @@ export function useRoom(socket: Socket<ServerToClientEvents, ClientToServerEvent
   );
 
   const leaveSpectate = useCallback(() => {
+    syncEpochRef.current += 1;
     socket?.emit('room:leaveSpectate');
     setRoomStoreState({
       room: null,

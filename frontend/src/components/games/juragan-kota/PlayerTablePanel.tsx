@@ -1,5 +1,6 @@
 'use client';
 
+import { memo, useMemo } from 'react';
 import type { DistrictColor, JuraganCard, JuraganPlayerView, Player } from '@/types';
 import GameCard from './GameCard';
 import {
@@ -29,7 +30,7 @@ export interface PlayerTablePanelProps {
   onSelectCompleteSet?: (color: DistrictColor) => void;
 }
 
-export default function PlayerTablePanel({
+function PlayerTablePanel({
   playerView,
   playerMeta,
   isMe = false,
@@ -57,7 +58,10 @@ export default function PlayerTablePanel({
         ? 'border-pink-200 shadow-soft'
         : 'border-pink-100 shadow-soft';
 
-  const sortedBank = [...playerView.bank].sort((a, b) => b.value - a.value);
+  const sortedBank = useMemo(
+    () => [...playerView.bank].sort((a, b) => b.value - a.value),
+    [playerView.bank],
+  );
 
   return (
     <section
@@ -149,7 +153,7 @@ export default function PlayerTablePanel({
 
               return (
                 <div
-                  key={`${set.color}-${setIdx}`}
+                  key={set.cards[0]?.id ?? `${set.color}-${setIdx}`}
                   className={`min-w-[148px] rounded-xl border-2 overflow-hidden bg-white transition-all ${
                     canPickSet
                       ? 'border-red-400 ring-2 ring-red-200'
@@ -308,3 +312,5 @@ export default function PlayerTablePanel({
     </section>
   );
 }
+
+export default memo(PlayerTablePanel);

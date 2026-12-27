@@ -1,7 +1,6 @@
 'use client';
 
-import type { CSSProperties } from 'react';
-import { motion } from 'framer-motion';
+import { memo, type CSSProperties } from 'react';
 import type { DistrictColor, JuraganCard } from '@/types';
 import { CARD_ACTION_META, DISTRICT_META, RAINBOW_GRADIENT } from './cardMeta';
 
@@ -96,7 +95,7 @@ function buildAriaLabel(card: JuraganCard, selected: boolean, highlightColor?: D
   return parts.join(', ');
 }
 
-export default function GameCard({
+function GameCard({
   card,
   size = 'normal',
   selected = false,
@@ -135,7 +134,11 @@ export default function GameCard({
     selected
       ? 'border-primary ring-4 ring-primary/40 shadow-md'
       : 'border-pink-100/90 hover:border-primary/60',
-    disabled ? 'opacity-55 cursor-not-allowed' : onClick ? 'cursor-pointer' : '',
+    disabled
+      ? 'opacity-55 cursor-not-allowed'
+      : isInteractive
+        ? 'cursor-pointer hover:-translate-y-1 hover:scale-[1.02] active:scale-[0.98] transition-transform'
+        : '',
     className,
   ]
     .filter(Boolean)
@@ -266,29 +269,28 @@ export default function GameCard({
 
   if (onClick) {
     return (
-      <motion.button
+      <button
         type="button"
         onClick={onClick}
         disabled={disabled}
         aria-label={ariaLabel}
         aria-pressed={selected}
-        whileHover={isInteractive ? { y: -4, scale: 1.02 } : undefined}
-        whileTap={isInteractive ? { scale: 0.98 } : undefined}
-        transition={{ type: 'spring', stiffness: 420, damping: 28 }}
         className={frameClasses}
       >
         {cardBody}
-      </motion.button>
+      </button>
     );
   }
 
   return (
-    <motion.div
+    <div
       role="img"
       aria-label={ariaLabel}
       className={frameClasses}
     >
       {cardBody}
-    </motion.div>
+    </div>
   );
 }
+
+export default memo(GameCard);

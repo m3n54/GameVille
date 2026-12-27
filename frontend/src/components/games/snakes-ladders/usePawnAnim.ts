@@ -24,6 +24,7 @@ export function usePawnAnim(
   segments?: Segment[],
   onComplete?: () => void,
   onTileEnter?: (tile: number, kind: TileEnterKind) => void,
+  segmentNonce?: number,
 ) {
   const reduced = useReducedMotion();
 
@@ -39,6 +40,7 @@ export function usePawnAnim(
     onTileEnterRef.current = onTileEnter;
   }, [onTileEnter]);
   const animRef = useRef<AnimState>({ path: [position], phase: 'idle' });
+  const lastAppliedNonceRef = useRef<number | undefined>(undefined);
 
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -59,13 +61,27 @@ export function usePawnAnim(
   }, []);
 
   useEffect(() => {
+    const hasNewNonce =
+      segmentNonce !== undefined && segmentNonce !== lastAppliedNonceRef.current;
     const lastTile = animRef.current.path[animRef.current.path.length - 1] ?? position;
-    if (lastTile === position && animRef.current.phase === 'idle') return;
+
+    // P2-6: ignore unchanged positions unless a brand-new segmentNonce arrived
+    // (which handles same-tile bounces/snakes cleanly without replaying stale segments).
+    if (!hasNewNonce && lastTile === position) return;
+
     const from = animRef.current.phase === 'idle' ? lastTile : animRef.current.path[0] ?? lastTile;
+    const useExplicitSegments =
+      Boolean(segments && segments.length > 0) &&
+      (segmentNonce === undefined || hasNewNonce);
+
+    if (hasNewNonce) {
+      lastAppliedNonceRef.current = segmentNonce;
+    }
+
     let nextPath: number[];
     let phase: Phase;
     let nextSegments: Segment[] | undefined;
-    if (segments && segments.length > 0) {
+    if (useExplicitSegments && segments) {
       nextPath = [];
       for (const seg of segments) {
         for (const t of seg.tiles) nextPath.push(t);
@@ -90,8 +106,10 @@ export function usePawnAnim(
       }
       nextSegments = undefined;
     }
-    setAnim({ path: nextPath, phase, segments: nextSegments });
-  }, [position, segments]);
+    const nextAnim: AnimState = { path: nextPath, phase, segments: nextSegments };
+    animRef.current = nextAnim;
+    setAnim(nextAnim);
+  }, [position, segments, segmentNonce]);
 
   useEffect(() => {
     animRef.current = anim;

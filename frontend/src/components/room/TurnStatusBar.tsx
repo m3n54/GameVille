@@ -81,9 +81,10 @@ export default function TurnStatusBar(props: TurnStatusBarProps) {
           {countdown !== null && (
             <div className="w-full h-1.5 bg-gray-100 rounded-full overflow-hidden">
               <motion.div
-                className={`h-full rounded-full ${barColorClass}`}
+                className={`h-full rounded-full origin-left ${barColorClass}`}
+                style={{ width: '100%' }}
                 initial={false}
-                animate={{ width: `${progressPct}%` }}
+                animate={{ scaleX: progressPct / 100 }}
                 transition={{ duration: 0.25, ease: 'linear' }}
               />
             </div>

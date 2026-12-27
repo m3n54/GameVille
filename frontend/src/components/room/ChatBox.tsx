@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { Socket } from 'socket.io-client';
 import type { ServerToClientEvents, ClientToServerEvents } from '@/types';
 
@@ -8,6 +8,7 @@ interface ChatBoxProps {
   socket: Socket<ServerToClientEvents, ClientToServerEvents> | null;
   myNickname: string;
   myId: string | null;
+  roomPin?: string;
 }
 
 interface ChatMessage {
@@ -19,49 +20,91 @@ interface ChatMessage {
 }
 
 const MAX_MESSAGES = 100;
+const MAX_STORED_ROOMS = 20;
+const chatHistoryByPin = new Map<string, ChatMessage[]>();
 
-export default function ChatBox({ socket, myNickname, myId }: ChatBoxProps) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+function getStoredMessages(roomPin?: string): ChatMessage[] {
+  if (!roomPin) return [];
+  return chatHistoryByPin.get(roomPin) ?? [];
+}
+
+function setStoredMessages(roomPin: string | undefined, next: ChatMessage[]): void {
+  if (!roomPin) return;
+  if (chatHistoryByPin.has(roomPin)) {
+    chatHistoryByPin.delete(roomPin);
+  }
+  chatHistoryByPin.set(roomPin, next);
+  while (chatHistoryByPin.size > MAX_STORED_ROOMS) {
+    const oldestKey = chatHistoryByPin.keys().next().value;
+    if (oldestKey === undefined) break;
+    chatHistoryByPin.delete(oldestKey);
+  }
+}
+
+export default function ChatBox({ socket, myNickname, myId, roomPin }: ChatBoxProps) {
+  const [messages, setMessages] = useState<ChatMessage[]>(() => getStoredMessages(roomPin));
   const [input, setInput] = useState('');
-  const endRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const prevRoomPinRef = useRef(roomPin);
+
+  useEffect(() => {
+    if (prevRoomPinRef.current !== roomPin) {
+      prevRoomPinRef.current = roomPin;
+      setMessages(getStoredMessages(roomPin));
+    }
+  }, [roomPin]);
+
+  const appendMessage = useCallback(
+    (msg: ChatMessage) => {
+      setMessages((prev) => {
+        const next = [...prev, msg];
+        const trimmed = next.length > MAX_MESSAGES ? next.slice(next.length - MAX_MESSAGES) : next;
+        setStoredMessages(roomPin, trimmed);
+        return trimmed;
+      });
+    },
+    [roomPin],
+  );
 
   useEffect(() => {
     if (!socket) return;
     const handler = (data: { playerId: string; nickname: string; text: string }) => {
-      setMessages((prev) => {
-        const next = [...prev, { ...data, id: `${Date.now()}-${Math.random()}`, timestamp: Date.now() }];
-        return next.length > MAX_MESSAGES ? next.slice(next.length - MAX_MESSAGES) : next;
+      appendMessage({
+        ...data,
+        id: `${Date.now()}-${Math.random()}`,
+        timestamp: Date.now(),
       });
     };
     socket.on('chat:received', handler);
     return () => {
       socket.off('chat:received', handler);
     };
-  }, [socket]);
+  }, [socket, appendMessage]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (messages.length === 0) return;
+    if (listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
+    }
   }, [messages]);
 
   const send = () => {
-    if (!input.trim() || !socket) return;
-    socket.emit('chat:message', { text: input.trim() });
-    setMessages((prev) => {
-      const next = [...prev, {
-        id: `me-${Date.now()}-${Math.random()}`,
-        playerId: myId ?? socket.id ?? '',
-        nickname: myNickname,
-        text: input.trim(),
-        timestamp: Date.now(),
-      }];
-      return next.length > MAX_MESSAGES ? next.slice(next.length - MAX_MESSAGES) : next;
+    const trimmed = input.trim();
+    if (!trimmed || !socket) return;
+    socket.emit('chat:message', { text: trimmed });
+    appendMessage({
+      id: `me-${Date.now()}-${Math.random()}`,
+      playerId: myId ?? socket.id ?? '',
+      nickname: myNickname,
+      text: trimmed,
+      timestamp: Date.now(),
     });
     setInput('');
   };
 
   return (
     <div className="flex flex-col h-64 bg-white rounded-cute shadow-soft">
-      <div className="flex-1 overflow-y-auto p-3 space-y-2">
+      <div ref={listRef} className="flex-1 overflow-y-auto p-3 space-y-2">
         {messages.map((msg) => {
           // FE-1: compare against the stable myId, not socket.id.
           const isSelf = msg.playerId !== '' && msg.playerId === myId;
@@ -80,7 +123,6 @@ export default function ChatBox({ socket, myNickname, myId }: ChatBoxProps) {
             </div>
           );
         })}
-        <div ref={endRef} />
       </div>
       <div className="p-2 border-t border-gray-100 flex gap-2">
         <input
@@ -89,13 +131,15 @@ export default function ChatBox({ socket, myNickname, myId }: ChatBoxProps) {
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && send()}
           placeholder="Ketik pesan..."
+          aria-label="Ketik pesan chat"
           maxLength={100}
-          className="flex-1 px-3 py-2 bg-gray-50 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-pink-200"
+          className="flex-1 min-w-0 px-3 py-2 bg-gray-50 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-pink-200"
         />
         <button
+          type="button"
           onClick={send}
           disabled={!input.trim()}
-          className="px-3 py-2 bg-primary text-white rounded-xl text-sm font-bold disabled:opacity-50"
+          className="shrink-0 min-h-[44px] px-3 py-2 bg-pink-500 text-white rounded-xl text-sm font-bold disabled:bg-pink-200 disabled:text-gray-800 disabled:cursor-not-allowed"
         >
           Kirim
         </button>

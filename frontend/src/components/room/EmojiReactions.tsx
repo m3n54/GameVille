@@ -17,17 +17,21 @@ interface FloatingEmoji {
   id: string;
   emoji: string;
   timestamp: number;
+  offsetX: number;
 }
 
 export default function EmojiReactions({ socket }: EmojiReactionsProps) {
   const [floating, setFloating] = useState<FloatingEmoji[]>([]);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const lastSentRef = useRef(0);
+  const offsetSeqRef = useRef(0);
 
   const pushFloating = useCallback((emoji: string) => {
     const id = `${Date.now()}-${Math.random()}`;
+    const slot = offsetSeqRef.current++ % 5;
+    const offsetX = (slot - 2) * 14;
     setFloating((prev) => {
-      const next = [...prev, { id, emoji, timestamp: Date.now() }];
+      const next = [...prev, { id, emoji, timestamp: Date.now(), offsetX }];
       return next.length > MAX_FLOATING ? next.slice(next.length - MAX_FLOATING) : next;
     });
     const t = setTimeout(() => {
@@ -80,11 +84,11 @@ export default function EmojiReactions({ socket }: EmojiReactionsProps) {
       </div>
       <div className="absolute bottom-full left-0 flex gap-2 pointer-events-none">
         <AnimatePresence>
-          {floating.map((f, i) => (
+          {floating.map((f) => (
             <motion.span
               key={f.id}
-              initial={{ y: 0, opacity: 1, x: i * 10 }}
-              animate={{ y: -60, opacity: 0, x: (i % 3) * 20 - 20 }}
+              initial={{ y: 0, opacity: 1, x: f.offsetX }}
+              animate={{ y: -60, opacity: 0, x: f.offsetX }}
               exit={{ opacity: 0 }}
               transition={{ duration: 2 }}
               className="text-2xl"

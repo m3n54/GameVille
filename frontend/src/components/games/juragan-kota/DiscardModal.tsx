@@ -1,28 +1,48 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import type { Socket } from 'socket.io-client';
 import { motion } from 'framer-motion';
-import type { JuraganCard } from '@/types';
+import type {
+  ClientToServerEvents,
+  JuraganCard,
+  ServerToClientEvents,
+} from '@/types';
 import Button from '@/components/ui/Button';
 import GameCard from './GameCard';
 
 const MAX_HAND_SIZE = 7;
 
 export interface DiscardModalProps {
+  socket?: Socket<ServerToClientEvents, ClientToServerEvents> | null;
   hand: readonly JuraganCard[];
   onDiscard: (cardIds: string[]) => void;
 }
 
-export default function DiscardModal({ hand, onDiscard }: DiscardModalProps) {
+export default function DiscardModal({ socket, hand, onDiscard }: DiscardModalProps) {
   const excess = Math.max(0, hand.length - MAX_HAND_SIZE);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [submitting, setSubmitting] = useState(false);
 
   const handIdSet = useMemo(() => new Set(hand.map((c) => c.id)), [hand]);
 
-  // Reset or prune selections whenever the hand shrinks/changes
+  // Reset or prune selections and submit lock whenever the hand shrinks/changes
   useEffect(() => {
     setSelectedIds((prev) => prev.filter((id) => handIdSet.has(id)).slice(0, excess));
+    setSubmitting(false);
   }, [handIdSet, excess]);
+
+  // Release submit lock if server rejects the discard with room:error
+  useEffect(() => {
+    if (!socket) return;
+    const handleRoomError = () => {
+      setSubmitting(false);
+    };
+    socket.on('room:error', handleRoomError);
+    return () => {
+      socket.off('room:error', handleRoomError);
+    };
+  }, [socket]);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
@@ -106,8 +126,12 @@ export default function DiscardModal({ hand, onDiscard }: DiscardModalProps) {
             </Button>
           )}
           <Button
-            disabled={selectedIds.length !== excess}
-            onClick={() => onDiscard(selectedIds)}
+            disabled={selectedIds.length !== excess || submitting}
+            onClick={() => {
+              if (submitting) return;
+              setSubmitting(true);
+              onDiscard(selectedIds);
+            }}
             className="w-full sm:w-auto"
           >
             🗑️ Buang {selectedIds.length} Kartu

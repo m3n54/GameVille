@@ -14,11 +14,22 @@ export default function HomePage() {
   const router = useRouter();
   const { socket, connected } = useSocket();
   const { createRoom, joinRoom, error, submitting } = useRoom(socket);
-  const [selectedPin, setSelectedPin] = useState('');
+  const [selectedPin, setSelectedPin] = useState<{ pin: string; seq: number }>({ pin: '', seq: 0 });
+  const [activeForm, setActiveForm] = useState<'create' | 'join' | null>(null);
   const joinSectionRef = useRef<HTMLDivElement | null>(null);
 
+  const handleCreateRoom = (name: string, nickname: string, color: string, emoji: string) => {
+    setActiveForm('create');
+    createRoom(name, nickname, color, emoji);
+  };
+
+  const handleJoinRoom = (pin: string, nickname: string, color: string, emoji: string) => {
+    setActiveForm('join');
+    joinRoom(pin, nickname, color, emoji);
+  };
+
   const handleSelectJoinPin = (pin: string) => {
-    setSelectedPin(pin);
+    setSelectedPin((prev) => ({ pin, seq: prev.seq + 1 }));
     joinSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
@@ -38,12 +49,22 @@ export default function HomePage() {
 
       <div className="flex flex-col md:flex-row gap-6 w-full max-w-2xl">
         <Card title="🆕 Buat Ruang Baru">
-          <CreateRoom onCreate={createRoom} error={error} submitting={submitting} />
+          <CreateRoom
+            onCreate={handleCreateRoom}
+            error={activeForm === 'create' ? error : null}
+            submitting={activeForm === 'create' && submitting}
+          />
         </Card>
 
         <div ref={joinSectionRef} className="flex-1 flex">
           <Card title="🔗 Masuk Ruang">
-            <JoinRoom onJoin={joinRoom} error={error} submitting={submitting} initialPin={selectedPin} />
+            <JoinRoom
+              onJoin={handleJoinRoom}
+              error={activeForm === 'join' ? error : null}
+              submitting={activeForm === 'join' && submitting}
+              initialPin={selectedPin.pin}
+              pinSelectionSeq={selectedPin.seq}
+            />
           </Card>
         </div>
       </div>

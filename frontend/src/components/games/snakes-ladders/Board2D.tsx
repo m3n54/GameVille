@@ -16,13 +16,16 @@ interface PlayerState {
    *  these on every diceResult so the pawn can visit every intermediate tile
    *  (walk step-by-step + slide continuous). Wired through usePawnAnim. */
   segments?: Segment[];
+  /** Monotonic per-roll nonce so same-tile bounces animate and stale segments never replay. */
+  segmentNonce?: number;
 }
 interface Props {
   players: PlayerState[];
   snakes: [number, number][];
   ladders: [number, number][];
-  currentTurn: number;
   glowTile?: { tile: number; kind: 'snake' | 'ladder' } | null;
+  /** Fired by usePawnAnim once a player's segment animation settles. */
+  onComplete?: (playerId: string, segmentNonce?: number) => void;
   /** Per-tile callback fired by usePawnAnim for each hop boundary. Container
    *  uses this to dispatch the per-hop SFX (existing 'hop' kind). */
   onTileEnter?: (playerId: string, tile: number, kind: 'walk' | 'sliding') => void;
@@ -30,7 +33,6 @@ interface Props {
 
 const STACK_OFFSET_STEP_PX = 6;
 const PAWN_SIZE_PX = 30;
-const NOOP = () => {};
 
 function buildSpecialTileSet(
   snakes: [number, number][],
@@ -50,18 +52,23 @@ function buildSpecialTileSet(
 
 function PawnLayer({
   p,
+  onComplete,
   onTileEnter,
 }: {
   p: PlayerState;
+  onComplete?: (playerId: string, segmentNonce?: number) => void;
   onTileEnter?: (playerId: string, tile: number, kind: 'walk' | 'sliding') => void;
 }) {
+  const handleComplete = useCallback(() => {
+    onComplete?.(p.id, p.segmentNonce);
+  }, [onComplete, p.id, p.segmentNonce]);
   const handleEnter = useCallback(
     (tile: number, kind: 'walk' | 'sliding') => {
       onTileEnter?.(p.id, tile, kind);
     },
     [onTileEnter, p.id],
   );
-  const display = usePawnAnim(p.position, p.segments, NOOP, handleEnter);
+  const display = usePawnAnim(p.position, p.segments, handleComplete, handleEnter, p.segmentNonce);
   const { row, col } = tileToVisualPos(display.tile);
   // Multi-pawn per tile: deterministic 2D diagonal slot via charCode mod. Socket.IO
   // ids are A-Za-z0-9_- — `parseInt(., 16)` was NaN ~70% of the time, breaking
@@ -97,11 +104,10 @@ function Board2D({
   players,
   snakes,
   ladders,
-  currentTurn,
   glowTile = null,
+  onComplete,
   onTileEnter,
 }: Props) {
-  void currentTurn;
   const specialTiles = useMemo(
     () => buildSpecialTileSet(snakes, ladders),
     [snakes, ladders],
@@ -186,6 +192,7 @@ function Board2D({
         <PawnLayer
           key={p.id}
           p={p}
+          onComplete={onComplete}
           onTileEnter={onTileEnter}
         />
       ))}
