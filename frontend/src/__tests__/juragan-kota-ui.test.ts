@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveTurnPlayerId } from '../lib/turnUtils';
+import { resolveTurnActionTimerUpdate, resolveTurnPlayerId } from '../lib/turnUtils';
 import { formatGameName } from '../lib/publicRoomUtils';
 import { getMaxPlayersForGame } from '../lib/botUtils';
 import {
@@ -175,5 +175,76 @@ describe('Juragan Kota frontend helpers', () => {
       getCardPlayModes({ id: 't1', type: 'tolak', name: 'Tolak Mentah!', value: 4 }),
       { canBank: true, canProperty: false, canAction: false },
     );
+  });
+
+  it('refreshes timer metadata on jkUpdate alongside turn and revealResult actions', () => {
+    assert.deepEqual(
+      resolveTurnActionTimerUpdate({
+        type: 'turn',
+        nextPlayerId: 'p2',
+        turnDurationMs: 90_000,
+        turnRemainingMs: 89_500,
+      }),
+      {
+        hasLiveTurn: true,
+        updateTurnPlayerId: true,
+        turnPlayerId: 'p2',
+        durationMs: 90_000,
+        applyRemaining: true,
+        remainingMs: 89_500,
+      },
+    );
+
+    assert.deepEqual(
+      resolveTurnActionTimerUpdate({
+        type: 'revealResult',
+        turnDurationMs: 90_000,
+        turnRemainingMs: 88_000,
+      }),
+      {
+        hasLiveTurn: true,
+        updateTurnPlayerId: false,
+        turnPlayerId: null,
+        durationMs: 90_000,
+        applyRemaining: true,
+        remainingMs: 88_000,
+      },
+    );
+
+    assert.deepEqual(
+      resolveTurnActionTimerUpdate({
+        type: 'jkUpdate',
+        kind: 'play',
+        turnDurationMs: 90_000,
+        turnRemainingMs: 90_000,
+      }),
+      {
+        hasLiveTurn: true,
+        updateTurnPlayerId: false,
+        turnPlayerId: null,
+        durationMs: 90_000,
+        applyRemaining: true,
+        remainingMs: 90_000,
+      },
+    );
+
+    assert.deepEqual(
+      resolveTurnActionTimerUpdate({
+        type: 'jkUpdate',
+        turnDurationMs: -100,
+        turnRemainingMs: undefined,
+      }),
+      {
+        hasLiveTurn: false,
+        updateTurnPlayerId: false,
+        turnPlayerId: null,
+        durationMs: null,
+        applyRemaining: false,
+        remainingMs: null,
+      },
+    );
+
+    assert.equal(resolveTurnActionTimerUpdate({ type: 'turnTimeout', who: 'p1' }), null);
+    assert.equal(resolveTurnActionTimerUpdate(null), null);
   });
 });

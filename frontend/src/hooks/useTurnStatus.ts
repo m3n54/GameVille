@@ -8,7 +8,13 @@ import type {
   Player,
   ServerToClientEvents,
 } from '@/types';
-import { formatTimeoutMessage, resolveTurnPlayerId } from '@/lib/turnUtils';
+import {
+  formatTimeoutMessage,
+  normalizeTurnDuration,
+  normalizeTurnRemaining,
+  resolveTurnActionTimerUpdate,
+  resolveTurnPlayerId,
+} from '@/lib/turnUtils';
 
 const DEFAULT_TURN_DURATION_MS = 90_000;
 const COUNTDOWN_TICK_MS = 250;
@@ -38,18 +44,6 @@ export interface TurnStatusState {
   remainingMs: number | null;
   durationMs: number;
   timeoutToast: string | null;
-}
-
-function normalizeDuration(durationMs: unknown): number | null {
-  return typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
-    ? durationMs
-    : null;
-}
-
-function normalizeRemaining(remainingMs: unknown): number | null {
-  return typeof remainingMs === 'number' && Number.isFinite(remainingMs)
-    ? Math.max(0, remainingMs)
-    : null;
 }
 
 function isSameSyncTurnMeta(a: SyncTurnMeta | null, b: SyncTurnMeta | null): boolean {
@@ -87,10 +81,10 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
     () => initialSyncTurn?.turnPlayerId ?? resolveTurnPlayerId(gameType, initialGameState),
   );
   const [durationMs, setDurationMs] = useState<number>(
-    () => normalizeDuration(initialSyncTurn?.turnDurationMs) ?? DEFAULT_TURN_DURATION_MS,
+    () => normalizeTurnDuration(initialSyncTurn?.turnDurationMs) ?? DEFAULT_TURN_DURATION_MS,
   );
   const [remainingMs, setRemainingMs] = useState<number | null>(
-    () => (isGameOver ? null : normalizeRemaining(initialSyncTurn?.turnRemainingMs)),
+    () => (isGameOver ? null : normalizeTurnRemaining(initialSyncTurn?.turnRemainingMs)),
   );
   const [timeoutToast, setTimeoutToast] = useState<string | null>(null);
   const [timerEpoch, setTimerEpoch] = useState(0);
@@ -150,11 +144,11 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
         setTurnPlayerId(
           initialSyncTurn.turnPlayerId ?? resolveTurnPlayerId(gameType, initialGameState),
         );
-        const nextDuration = normalizeDuration(initialSyncTurn.turnDurationMs);
+        const nextDuration = normalizeTurnDuration(initialSyncTurn.turnDurationMs);
         if (nextDuration !== null) {
           setDurationMs(nextDuration);
         }
-        applyRemainingMs(normalizeRemaining(initialSyncTurn.turnRemainingMs));
+        applyRemainingMs(normalizeTurnRemaining(initialSyncTurn.turnRemainingMs));
       } else {
         setTurnPlayerId(resolveTurnPlayerId(gameType, initialGameState));
         applyRemainingMs(null);
@@ -167,40 +161,37 @@ export function useTurnStatus(opts: UseTurnStatusOptions): TurnStatusState {
     }
   }, [gameType, initialGameState, initialSyncTurn, applyRemainingMs]);
 
-  // Subscribe to turn, revealResult, turnTimeout, and game:over socket events.
+  // Subscribe to turn, revealResult, jkUpdate, turnTimeout, and game:over socket events.
   useEffect(() => {
     if (!socket) return;
 
     const handleAction = (data: unknown) => {
       if (!data || typeof data !== 'object') return;
+
+      const timerUpdate = resolveTurnActionTimerUpdate(data);
+      if (timerUpdate) {
+        if (timerUpdate.hasLiveTurn) {
+          hasLiveTurnRef.current = true;
+        }
+        if (timerUpdate.updateTurnPlayerId) {
+          setTurnPlayerId(timerUpdate.turnPlayerId);
+        }
+        if (timerUpdate.durationMs !== null) {
+          setDurationMs(timerUpdate.durationMs);
+        }
+        if (timerUpdate.applyRemaining) {
+          applyRemainingMs(timerUpdate.remainingMs);
+        }
+        return;
+      }
+
       const action = data as {
         type?: unknown;
-        nextPlayerId?: unknown;
-        turnRemainingMs?: unknown;
-        turnDurationMs?: unknown;
         who?: unknown;
         timedOutAction?: unknown;
       };
 
-      if (action.type === 'turn') {
-        hasLiveTurnRef.current = true;
-        setTurnPlayerId(typeof action.nextPlayerId === 'string' ? action.nextPlayerId : null);
-        const nextDuration = normalizeDuration(action.turnDurationMs);
-        if (nextDuration !== null) {
-          setDurationMs(nextDuration);
-        }
-        applyRemainingMs(normalizeRemaining(action.turnRemainingMs));
-      } else if (action.type === 'revealResult') {
-        const nextDuration = normalizeDuration(action.turnDurationMs);
-        if (nextDuration !== null) {
-          setDurationMs(nextDuration);
-        }
-        const nextRemaining = normalizeRemaining(action.turnRemainingMs);
-        if (nextRemaining !== null) {
-          hasLiveTurnRef.current = true;
-          applyRemainingMs(nextRemaining);
-        }
-      } else if (action.type === 'turnTimeout') {
+      if (action.type === 'turnTimeout') {
         const whoId = typeof action.who === 'string' ? action.who : undefined;
         const timedOutPlayer = whoId
           ? playersRef.current.find((p) => p.id === whoId)

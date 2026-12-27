@@ -2,6 +2,76 @@ import type { GameType, Player } from '@/types';
 
 export type CountdownUrgency = 'normal' | 'warning' | 'critical';
 
+export interface TurnActionTimerUpdate {
+  hasLiveTurn: boolean;
+  updateTurnPlayerId: boolean;
+  turnPlayerId: string | null;
+  durationMs: number | null;
+  applyRemaining: boolean;
+  remainingMs: number | null;
+}
+
+/**
+ * Normalizes a turn duration in milliseconds, returning null when missing or non-positive.
+ */
+export function normalizeTurnDuration(durationMs: unknown): number | null {
+  return typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
+    ? durationMs
+    : null;
+}
+
+/**
+ * Normalizes remaining turn milliseconds, clamping negative values to 0 or returning null when invalid.
+ */
+export function normalizeTurnRemaining(remainingMs: unknown): number | null {
+  return typeof remainingMs === 'number' && Number.isFinite(remainingMs)
+    ? Math.max(0, remainingMs)
+    : null;
+}
+
+/**
+ * Extracts turn-player and countdown timer updates from a `game:action` payload.
+ * Returns null for action types that do not carry turn/timer sync metadata.
+ */
+export function resolveTurnActionTimerUpdate(data: unknown): TurnActionTimerUpdate | null {
+  if (!data || typeof data !== 'object') {
+    return null;
+  }
+
+  const action = data as {
+    type?: unknown;
+    nextPlayerId?: unknown;
+    turnRemainingMs?: unknown;
+    turnDurationMs?: unknown;
+  };
+
+  if (action.type === 'turn') {
+    return {
+      hasLiveTurn: true,
+      updateTurnPlayerId: true,
+      turnPlayerId: typeof action.nextPlayerId === 'string' ? action.nextPlayerId : null,
+      durationMs: normalizeTurnDuration(action.turnDurationMs),
+      applyRemaining: true,
+      remainingMs: normalizeTurnRemaining(action.turnRemainingMs),
+    };
+  }
+
+  if (action.type === 'revealResult' || action.type === 'jkUpdate') {
+    const durationMs = normalizeTurnDuration(action.turnDurationMs);
+    const remainingMs = normalizeTurnRemaining(action.turnRemainingMs);
+    return {
+      hasLiveTurn: remainingMs !== null,
+      updateTurnPlayerId: false,
+      turnPlayerId: null,
+      durationMs,
+      applyRemaining: remainingMs !== null,
+      remainingMs,
+    };
+  }
+
+  return null;
+}
+
 /**
  * Resolves the socket/player ID whose turn is currently active for the given
  * game state, or null if the game is not in an active turn-taking state.

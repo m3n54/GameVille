@@ -177,7 +177,7 @@ export default function GameCard({
       >
         {card.type === 'money' ? (
           <div className="flex-1 flex flex-col items-center justify-center">
-            <span className={isCompact ? 'text-lg leading-none' : 'text-2xl leading-none'}>
+            <span aria-hidden="true" className={isCompact ? 'text-lg leading-none' : 'text-2xl leading-none'}>
               {emoji}
             </span>
             <span

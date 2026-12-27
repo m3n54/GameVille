@@ -326,6 +326,7 @@ function stopExitSweeper(): void {
 //   hangman        → state.playerOrder[]
 //   sea-battle     → state.player1Id / player2Id / currentTurn (string id)
 //   minesweeper    → state.playerOrder[]
+//   juragan-kota   → state.players[].id / winner / pendingAction.* (source/targets/responded/tolakChain)
 export function renameEnginePlayerId(gameType: string, state: unknown, oldId: string, newId: string): void {
   switch (gameType) {
     case 'snakes-ladders': {

@@ -107,7 +107,7 @@ export const DISTRICT_META: Record<DistrictColor, DistrictMeta> = {
     emoji: '🏖️',
     required: 3,
     rents: [2, 4, 6],
-    hex: '#EAB308',
+    hex: '#B45309',
     lightHex: '#FEF9C3',
     textHex: '#854D0E',
     badgeClass: 'bg-yellow-100 text-yellow-900 border-yellow-300',
