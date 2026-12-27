@@ -280,10 +280,12 @@ export class MinesweeperEngine extends BaseGame {
     if (state.winner) return { playerOrder: state.playerOrder };
     const idx = state.playerOrder.indexOf(playerId);
     if (idx === -1) return { playerOrder: state.playerOrder };
+    const wasActive = idx === state.currentTurn;
     const next = [...state.playerOrder];
     next.splice(idx, 1);
     if (next.length === 0) {
       state.playerOrder = next;
+      state.chainActive = false;
       return { playerOrder: next };
     }
     if (state.currentTurn > idx) {
@@ -291,7 +293,7 @@ export class MinesweeperEngine extends BaseGame {
     } else if (state.currentTurn >= next.length) {
       state.currentTurn = 0;
     }
-    if (next.length === 1) state.chainActive = false;
+    if (wasActive || next.length === 1) state.chainActive = false;
     state.playerOrder = next;
     return { playerOrder: next };
   }

@@ -11,7 +11,19 @@ import {
   getActiveResponderId,
   type JuraganKotaState,
 } from './games/juragan-kota';
-import { leaveRoom, getRoom, findByPlayer, listRooms, deleteRoom, markPendingExit, expirePendingExits, clearPendingExit, resetRoomForNewGame } from './rooms';
+import {
+  leaveRoom,
+  getRoom,
+  findByPlayer,
+  listRooms,
+  deleteRoom,
+  markPendingExit,
+  expirePendingExits,
+  clearPendingExit,
+  resetRoomForNewGame,
+  EMPTY_ROOM_TTL_MS,
+  getEmptyRoomSince,
+} from './rooms';
 import { broadcastGameOver, broadcastGameState, dispatchEngineEvents, type IOServer } from './broadcaster';
 import { cancelBotTurn, cancelAllBotTurns, scheduleBotTurnIfNeeded } from './bots/botRunner';
 import { spectatorChannel, clearRoomSpectators } from './spectators';
@@ -41,6 +53,7 @@ export function notifyPublicRoomsChanged(): void {
 let exitSweeperHandle: NodeJS.Timeout | null = null;
 let timeoutSweeperHandle: NodeJS.Timeout | null = null;
 let roomSweeperHandle: NodeJS.Timeout | null = null;
+let rateBucketSweeperHandle: NodeJS.Timeout | null = null;
 
 export const engines: Record<string, BaseGame> = {
   'snakes-ladders': new SnakesLaddersEngine(),
@@ -210,15 +223,14 @@ export function processPlayerExit(io: IO, socketId: string, opts: { immediate?: 
     console.log(`[Room] ${result.roomId} new host: ${result.newHost.nickname}`);
   }
 
-  // P1-2: check finished state BEFORE GAMES.get — broadcastGameOver already
-  // deleted the GAMES entry, so checking after `if (!game) return` made this
-  // branch dead code and left rooms stuck in 'finished'.
-  if (room.state === 'finished') {
+  // P1-2 + P1-4: check finished / emptied-finished state BEFORE GAMES.get so
+  // spectators are ALWAYS released and finished rooms reset cleanly to lobby.
+  if (room.state === 'finished' || result.wasFinishedEmptied || room.players.length === 0) {
     const reset = resetRoomForNewGame(result.roomId);
     cancelBotTurn(result.roomId);
     GAMES.delete(result.roomId);
+    endRoomSpectators(io, result.roomId, 'Permainan kembali ke lobby');
     if (reset) {
-      endRoomSpectators(io, result.roomId, 'Permainan kembali ke lobby');
       io.to(result.roomId).emit('player:update', reset.players);
       io.to(result.roomId).emit('room:state', reset);
     }
@@ -241,6 +253,7 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
   const room = getRoom(roomId);
   const engine = engines[game.gameType];
   if (!room || !engine) return;
+  const prevTurnId = computeNextTurnId(game);
   const outcome = engine.removePlayer(game.state, leaverId);
   game.playerOrder = outcome.playerOrder.length > 0
     ? outcome.playerOrder
@@ -258,6 +271,7 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
       (id) => {
         cancelBotTurn(id);
         evictDisconnectedPlayers(io, id);
+        notifyPublicRoomsChanged();
       },
       {
         isPerPlayer: isPerPlayerGame(game.gameType),
@@ -270,6 +284,9 @@ function finishImmediateMidGameExit(io: IO, roomId: string, game: GameInstance, 
       projectSpectatorState: stateForSpectator,
     });
     const nextId = computeNextTurnId(game);
+    if (nextId && nextId !== prevTurnId) {
+      game.lastActionAt = Date.now();
+    }
     if (nextId) {
       io.to(roomId).to(spectatorChannel(roomId)).emit('game:action', {
         type: 'turn',
@@ -499,12 +516,35 @@ function stopTimeoutSweeper(): void {
   }
 }
 
-// === Rate limiting (M7) =====================================================
-// Tiny sliding-window limiter keyed by socket id + event name. In-memory by
-// design — the server is single-instance on Render free tier.
-const rateBuckets = new Map<string, number[]>();
+// === Rate limiting (M7 + P1-5) ==============================================
+// Tiny sliding-window limiter keyed by socket id / IP + event name. In-memory
+// by design — bounded by MAX_RATE_BUCKETS with oldest-key eviction and managed
+// expiry sweepers so idle keys never leak unboundedly.
+interface RateBucket {
+  timestamps: number[];
+  expiresAt: number;
+}
 
-const RATE_PREFIXES = ['create', 'join', 'sync', 'act', 'chat', 'react', 'bot', 'spectate', 'visibility', 'watch'] as const;
+export const MAX_RATE_BUCKETS = 10_000;
+const rateBuckets = new Map<string, RateBucket>();
+
+const RATE_PREFIXES = [
+  'create',
+  'join',
+  'sync',
+  'spectate',
+  'watch',
+  'visibility',
+  'bot',
+  'act',
+  'chat',
+  'react',
+  'select',
+  'ready',
+  'start',
+  'rematch',
+  'return',
+] as const;
 
 // P1-16: O(1) prefix deletes instead of O(N) full-Map key copy & scan.
 export function clearRateLimitsForSocket(socketId: string): void {
@@ -515,39 +555,72 @@ export function clearRateLimitsForSocket(socketId: string): void {
 
 export function allowEvent(key: string, max: number, windowMs: number): boolean {
   const now = Date.now();
-  const bucket = (rateBuckets.get(key) ?? []).filter((t) => now - t < windowMs);
-  if (bucket.length >= max) {
-    rateBuckets.set(key, bucket); // drop expired entries even when rejecting
+  const existing = rateBuckets.get(key);
+  const timestamps = existing ? existing.timestamps.filter((t) => now - t < windowMs) : [];
+
+  if (timestamps.length >= max) {
+    const latest = timestamps[timestamps.length - 1] ?? now;
+    rateBuckets.delete(key);
+    rateBuckets.set(key, { timestamps, expiresAt: latest + windowMs });
     return false;
   }
-  bucket.push(now);
-  rateBuckets.set(key, bucket);
+
+  if (!existing && rateBuckets.size >= MAX_RATE_BUCKETS) {
+    const oldestKey = rateBuckets.keys().next().value;
+    if (oldestKey !== undefined) {
+      rateBuckets.delete(oldestKey);
+    }
+  }
+
+  timestamps.push(now);
+  rateBuckets.delete(key);
+  rateBuckets.set(key, { timestamps, expiresAt: now + windowMs });
   return true;
 }
 
-// Periodically drop stale buckets so the map doesn't grow forever.
-const rateBucketSweeper = setInterval(() => {
-  const now = Date.now();
-  for (const [key, times] of rateBuckets) {
-    const alive = times.filter((t) => now - t < 60_000);
-    if (alive.length === 0) rateBuckets.delete(key);
-    else rateBuckets.set(key, alive);
+export function sweepRateBuckets(now = Date.now()): void {
+  for (const [key, entry] of rateBuckets) {
+    if (now > entry.expiresAt) {
+      rateBuckets.delete(key);
+    }
   }
-}, 60_000);
-rateBucketSweeper.unref();
+}
 
-// === Room TTL sweep (L1 + M-4) ==============================================
+export function startRateBucketSweeper(): void {
+  stopRateBucketSweeper();
+  const handle = setInterval(() => sweepRateBuckets(Date.now()), 60_000);
+  handle.unref();
+  rateBucketSweeperHandle = handle;
+}
+
+export function stopRateBucketSweeper(): void {
+  if (rateBucketSweeperHandle) {
+    clearInterval(rateBucketSweeperHandle);
+    rateBucketSweeperHandle = null;
+  }
+}
+
+export function getRateBucketCount(): number {
+  return rateBuckets.size;
+}
+
+// === Room TTL sweep (L1 + M-4 + P1-4) =======================================
 // Pure sweep logic, separated from the interval so tests can drive it with a
 // synthetic clock. L1: 'waiting' rooms whose host idles for hours would
 // otherwise live forever. M-4: 'finished' rooms linger too when players sit on
 // the winner modal without leaving — same 2h TTL, plus a defensive GAMES
 // delete (broadcastGameOver normally removed the instance already).
+// P1-4: emptied rooms (e.g. preserved emptied 'finished' rooms) expire after
+// EMPTY_ROOM_TTL_MS so they cannot be used to exhaust MAX_ROOMS.
 const PLAYING_MAX_IDLE_MS = 12 * 60 * 60 * 1000;
 
 export function sweepRooms(now: number, io?: IO): void {
   let removedAny = false;
   for (const room of listRooms()) {
-    if (room.state === 'playing') {
+    if (room.players.length === 0) {
+      const emptySince = getEmptyRoomSince(room.id) ?? room.createdAt;
+      if (now - emptySince <= EMPTY_ROOM_TTL_MS) continue;
+    } else if (room.state === 'playing') {
       const game = GAMES.get(room.id);
       const lastActive = game?.lastActionAt ?? room.createdAt;
       if (now - lastActive <= PLAYING_MAX_IDLE_MS) continue;
@@ -592,7 +665,7 @@ export function stopAllSweepers(): void {
   stopExitSweeper();
   stopTimeoutSweeper();
   stopRoomSweeper();
-  clearInterval(rateBucketSweeper);
+  stopRateBucketSweeper();
   cancelAllBotTurns();
 }
 

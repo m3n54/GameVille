@@ -8,6 +8,7 @@ import type {
 import { ALL_DISTRICTS, createJuraganDeck, drawCards, shuffleCards } from './deck';
 import {
   addPropertyCard,
+  consolidateIncompleteSets,
   countCompleteDistinctSets,
   findBestWildcardColor,
   getActiveResponderId,
@@ -494,6 +495,7 @@ export class JuraganKotaEngine extends BaseGame {
     if (oldSet.cards.length === 0) {
       check.player.properties.splice(info.setIndex, 1);
     }
+    consolidateIncompleteSets(check.player, info.color);
     addPropertyCard(check.player, info.card, toColor);
     state.lastLog = `Memindahkan ${info.card.name} ke distrik ${toColor}`;
 

@@ -158,6 +158,7 @@ describe('Public Rooms & Spectator Mode integration', () => {
     // Private room rejected
     const privReject = await emitAck<SpectateAck>(spec, 'room:spectate', { pin: room.pin });
     expect(privReject.ok).toBe(false);
+    expect(privReject.error).toBe('Ruang tidak ditemukan atau tidak dapat ditonton');
 
     // Waiting public room rejected
     await emitAck(host, 'room:setVisibility', { isPublic: true });

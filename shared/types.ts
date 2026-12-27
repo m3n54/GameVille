@@ -194,16 +194,15 @@ export interface HangmanState {
   correctLetters: (string | null)[];
   remainingAttempts: number;
   currentTurn: number;
-  // H8: tighten winner type — engine uses 'team' (co-op win) or 'none'
-  // (abandoned), or a specific playerId for solo win. Was `string | null`
-  // which let TypeScript accept arbitrary garbage.
-  winner: 'team' | 'none' | string | null;
+  // H8: tighten winner type — HangmanEngine is co-op and only sets 'team'
+  // (win or forfeit survivor), 'none' (loss/abandoned), or null while active.
+  winner: 'team' | 'none' | null;
 }
 
 // Client-facing projection of HangmanState. The secret word is stripped while
 // playing and revealed on game-over. Shared with frontend so the view type is
 // part of the public contract (was server-only in games/hangman.ts:5).
-export type HangmanView = HangmanState & { playerOrder: string[] };
+export type HangmanView = HangmanState & { playerOrder: string[]; word?: string };
 
 export interface Ship {
   type: string;

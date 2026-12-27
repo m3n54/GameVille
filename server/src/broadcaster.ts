@@ -75,8 +75,11 @@ export function broadcastGameOver(
   } else {
     winnerName = room?.players.find((p) => p.id === winnerId)?.nickname ?? 'Unknown';
   }
-  io.to(instance.roomId).to(spectatorChannel(instance.roomId)).emit('game:over', { winnerId, winnerName });
   setRoomState(instance.roomId, 'finished');
+  if (room) {
+    io.to(instance.roomId).to(spectatorChannel(instance.roomId)).emit('room:state', room);
+  }
+  io.to(instance.roomId).to(spectatorChannel(instance.roomId)).emit('game:over', { winnerId, winnerName });
   games.delete(instance.roomId);
   onAfterGameOver?.(instance.roomId);
 }

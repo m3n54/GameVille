@@ -61,6 +61,39 @@ export function addPropertyCard(
   }
 }
 
+export function consolidateIncompleteSets(
+  player: { properties: DistrictSet[] },
+  color: DistrictColor,
+): void {
+  const targetSize = DISTRICT_SET_SIZE[color];
+  const incomplete = player.properties.filter(
+    (s) => s.color === color && s.cards.length < targetSize,
+  );
+  if (incomplete.length < 2) return;
+
+  let dstIdx = 0;
+  let srcIdx = incomplete.length - 1;
+  while (dstIdx < srcIdx) {
+    const dst = incomplete[dstIdx]!;
+    const src = incomplete[srcIdx]!;
+    const space = targetSize - dst.cards.length;
+    if (space <= 0) {
+      dstIdx++;
+      continue;
+    }
+    if (src.cards.length === 0) {
+      srcIdx--;
+      continue;
+    }
+    const takeCount = Math.min(space, src.cards.length);
+    dst.cards.push(...src.cards.splice(0, takeCount));
+    if (dst.cards.length >= targetSize) dstIdx++;
+    if (src.cards.length === 0) srcIdx--;
+  }
+
+  player.properties = player.properties.filter((s) => s.cards.length > 0);
+}
+
 export function removeAssetCard(
   player: { bank: JuraganCard[]; properties: DistrictSet[] },
   cardId: string,
@@ -80,6 +113,7 @@ export function removeAssetCard(
       if (set.cards.length === 0) {
         player.properties.splice(i, 1);
       }
+      consolidateIncompleteSets(player, color);
       return card ? { card, source: 'property', color } : null;
     }
   }

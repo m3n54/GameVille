@@ -7,6 +7,7 @@ import {
   extractRequestProto,
   isOriginAllowed,
   createInternalProxyMiddleware,
+  checkUpstreamHealth,
 } from '../corsConfig';
 
 describe('parseCorsOrigins', () => {
@@ -23,12 +24,24 @@ describe('parseCorsOrigins', () => {
 });
 
 describe('extractRequestHost', () => {
-  it('prefers the first entry of x-forwarded-host over host', () => {
+  it('ignores x-forwarded-host by default (trustProxy=false) and uses host header', () => {
     expect(
       extractRequestHost({
-        'x-forwarded-host': 'Play.MyVPS.id, 10.0.0.1',
-        host: '127.0.0.1:3000',
+        'x-forwarded-host': 'evil.example',
+        host: '192.168.1.10:3000',
       }),
+    ).toBe('192.168.1.10:3000');
+  });
+
+  it('prefers the first entry of x-forwarded-host over host when trustProxy=true', () => {
+    expect(
+      extractRequestHost(
+        {
+          'x-forwarded-host': 'Play.MyVPS.id, 10.0.0.1',
+          host: '127.0.0.1:3000',
+        },
+        true,
+      ),
     ).toBe('play.myvps.id');
   });
 
@@ -37,33 +50,45 @@ describe('extractRequestHost', () => {
   });
 
   it('rejects malformed host headers', () => {
-    expect(extractRequestHost({ 'x-forwarded-host': 'evil.com/path' })).toBeUndefined();
+    expect(extractRequestHost({ 'x-forwarded-host': 'evil.com/path' }, true)).toBeUndefined();
     expect(extractRequestHost({ host: 'user@evil.com' })).toBeUndefined();
     expect(extractRequestHost({ host: '   ' })).toBeUndefined();
   });
 });
 
 describe('extractRequestProto', () => {
-  it('extracts first valid http/https protocol from x-forwarded-proto', () => {
-    expect(extractRequestProto({ 'x-forwarded-proto': 'HTTPS, http' })).toBe('https');
-    expect(extractRequestProto({ 'x-forwarded-proto': 'http' })).toBe('http');
-    expect(extractRequestProto({ 'x-forwarded-proto': ['https'] })).toBe('https');
+  it('ignores x-forwarded-proto by default (trustProxy=false)', () => {
+    expect(extractRequestProto({ 'x-forwarded-proto': 'https' })).toBeUndefined();
+  });
+
+  it('extracts first valid http/https protocol from x-forwarded-proto when trustProxy=true', () => {
+    expect(extractRequestProto({ 'x-forwarded-proto': 'HTTPS, http' }, true)).toBe('https');
+    expect(extractRequestProto({ 'x-forwarded-proto': 'http' }, true)).toBe('http');
+    expect(extractRequestProto({ 'x-forwarded-proto': ['https'] }, true)).toBe('https');
   });
 
   it('returns undefined when absent or invalid', () => {
-    expect(extractRequestProto({})).toBeUndefined();
-    expect(extractRequestProto({ 'x-forwarded-proto': 'javascript' })).toBeUndefined();
-    expect(extractRequestProto({ 'x-forwarded-proto': '   ' })).toBeUndefined();
+    expect(extractRequestProto({}, true)).toBeUndefined();
+    expect(extractRequestProto({ 'x-forwarded-proto': 'javascript' }, true)).toBeUndefined();
+    expect(extractRequestProto({ 'x-forwarded-proto': '   ' }, true)).toBeUndefined();
   });
 });
 
 describe('isOriginAllowed', () => {
-  it('allows exact origins and wildcard subdomains', () => {
-    const allowed = ['http://localhost:3000', 'https://*.vercel.app'];
+  it('allows exact origins and single-label wildcard subdomains (including project-scoped prefix)', () => {
+    const allowed = [
+      'http://localhost:3000',
+      'https://game-ville-neon-*.vercel.app',
+      'https://*.example.org',
+    ];
     expect(isOriginAllowed('http://localhost:3000', allowed)).toBe(true);
-    expect(isOriginAllowed('https://gameville-pr1.vercel.app', allowed)).toBe(true);
-    expect(isOriginAllowed('https://vercel.app', allowed)).toBe(false);
-    expect(isOriginAllowed('http://gameville-pr1.vercel.app', allowed)).toBe(false);
+    expect(isOriginAllowed('https://game-ville-neon-pr1.vercel.app', allowed)).toBe(true);
+    expect(isOriginAllowed('https://attacker.vercel.app', allowed)).toBe(false);
+    expect(isOriginAllowed('https://game-ville-neon-a.b.vercel.app', allowed)).toBe(false);
+    expect(isOriginAllowed('https://app.example.org', allowed)).toBe(true);
+    expect(isOriginAllowed('https://nested.app.example.org', allowed)).toBe(false);
+    expect(isOriginAllowed('https://example.org', allowed)).toBe(false);
+    expect(isOriginAllowed('http://game-ville-neon-pr1.vercel.app', allowed)).toBe(false);
     expect(isOriginAllowed('https://evil.com', allowed)).toBe(false);
   });
 
@@ -270,5 +295,62 @@ describe('createInternalProxyMiddleware', () => {
     const healthRes = await fetch(`http://127.0.0.1:${proxyPort}/health`);
     expect(healthRes.status).toBe(200);
     expect(await healthRes.json()).toEqual({ status: 'ok' });
+  });
+
+  it('overwrites client-forged X-Forwarded-* headers when trustProxy=false and preserves them when trustProxy=true', async () => {
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    const upstream = createServer((req, res) => {
+      seenHeaders = { ...req.headers };
+      res.end('ok');
+    });
+    const upstreamPort = await listenOnRandomPort(upstream);
+
+    const untrustedApp = express();
+    untrustedApp.use(createInternalProxyMiddleware(`http://127.0.0.1:${upstreamPort}`, { trustProxy: false }));
+    const untrustedPort = await listenOnRandomPort(createServer(untrustedApp));
+
+    await fetch(`http://127.0.0.1:${untrustedPort}/test`, {
+      headers: {
+        'X-Forwarded-Host': 'evil.example',
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    expect(seenHeaders['x-forwarded-host']).toBe(`127.0.0.1:${untrustedPort}`);
+    expect(seenHeaders['x-forwarded-proto']).toBe('http');
+
+    const trustedApp = express();
+    trustedApp.use(createInternalProxyMiddleware(`http://127.0.0.1:${upstreamPort}`, { trustProxy: true }));
+    const trustedPort = await listenOnRandomPort(createServer(trustedApp));
+
+    await fetch(`http://127.0.0.1:${trustedPort}/test`, {
+      headers: {
+        'X-Forwarded-Host': 'play.myvps.id',
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    expect(seenHeaders['x-forwarded-host']).toBe('play.myvps.id');
+    expect(seenHeaders['x-forwarded-proto']).toBe('https');
+  });
+
+  it('checkUpstreamHealth returns true for healthy upstream and false for unreachable or 5xx upstream', async () => {
+    const okUpstream = createServer((_req, res) => {
+      res.statusCode = 200;
+      res.end();
+    });
+    const okPort = await listenOnRandomPort(okUpstream);
+    expect(await checkUpstreamHealth(`http://127.0.0.1:${okPort}`)).toBe(true);
+
+    const failUpstream = createServer((_req, res) => {
+      res.statusCode = 502;
+      res.end();
+    });
+    const failPort = await listenOnRandomPort(failUpstream);
+    expect(await checkUpstreamHealth(`http://127.0.0.1:${failPort}`)).toBe(false);
+
+    const dead = createServer();
+    const deadPort = await listenOnRandomPort(dead);
+    await new Promise<void>((resolve) => dead.close(() => resolve()));
+    servers.pop();
+    expect(await checkUpstreamHealth(`http://127.0.0.1:${deadPort}`, 300)).toBe(false);
   });
 });

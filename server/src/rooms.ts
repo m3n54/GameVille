@@ -6,6 +6,14 @@ import { GAME_PLAYER_REQUIREMENTS } from './games/base';
 const ROOMS = new Map<string, Room>();
 const PIN_TO_ROOM = new Map<string, string>();
 export const MAX_ROOMS = 1000;
+export const EMPTY_ROOM_TTL_MS = 2 * 60_000;
+
+// Server-only tracker of when an emptied 'finished' room became empty (P1-4).
+const EMPTY_ROOM_SINCE = new Map<string, number>();
+
+export function getEmptyRoomSince(roomId: string): number | undefined {
+  return EMPTY_ROOM_SINCE.get(roomId);
+}
 
 // Server-only reconnect tokens keyed by `${roomId}:${nickname}` (never broadcast
 // in Room/Player payloads). Proves seat ownership during room:sync reconnects.
@@ -24,8 +32,11 @@ export function issueSeatToken(roomId: string, nickname: string): string {
 export function verifySeatToken(roomId: string, nickname: string, candidate: unknown): boolean {
   if (typeof candidate !== 'string' || candidate.length === 0) return false;
   const expected = SEAT_TOKENS.get(seatTokenKey(roomId, nickname));
-  if (!expected || expected.length !== candidate.length) return false;
-  return timingSafeEqual(Buffer.from(expected), Buffer.from(candidate));
+  if (!expected) return false;
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const candidateBuf = Buffer.from(candidate, 'utf8');
+  if (expectedBuf.length !== candidateBuf.length) return false;
+  return timingSafeEqual(expectedBuf, candidateBuf);
 }
 
 function clearRoomSeatTokens(roomId: string): void {
@@ -98,6 +109,12 @@ export function clearPendingExit(socketId: string): void {
   PENDING_EXITS.delete(socketId);
 }
 
+function clearRoomPendingExits(roomId: string): void {
+  for (const [socketId, entry] of Array.from(PENDING_EXITS.entries())) {
+    if (entry.roomId === roomId) PENDING_EXITS.delete(socketId);
+  }
+}
+
 // R1: PIN lookup across ALL room states. findByPin only matches 'waiting'
 // rooms (the join lock), but the mid-game rejoin needs to find a 'playing'
 // room by the PIN in the page URL.
@@ -153,9 +170,30 @@ export function validatePlayer(data: {
   return null;
 }
 
+function evictOldestEmptyRoom(): boolean {
+  let oldestId: string | null = null;
+  let oldestSince = Infinity;
+  for (const [roomId, since] of EMPTY_ROOM_SINCE) {
+    const room = ROOMS.get(roomId);
+    if (!room || room.players.length > 0) {
+      EMPTY_ROOM_SINCE.delete(roomId);
+      continue;
+    }
+    if (since < oldestSince) {
+      oldestSince = since;
+      oldestId = roomId;
+    }
+  }
+  if (!oldestId) return false;
+  deleteRoom(oldestId);
+  return true;
+}
+
 function generatePin(): string {
-  if (ROOMS.size >= MAX_ROOMS) {
-    throw new Error('Server sedang penuh, coba lagi nanti');
+  while (ROOMS.size >= MAX_ROOMS) {
+    if (!evictOldestEmptyRoom()) {
+      throw new Error('Server sedang penuh, coba lagi nanti');
+    }
   }
   for (let attempt = 0; attempt < 100; attempt++) {
     const pin = randomInt(100000, 1000000).toString();
@@ -204,19 +242,20 @@ export function joinRoom(pin: string, data: { nickname: string; color: string; e
   const room = findByPin(pin);
   if (!room) return { ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' };
   if (room.state !== 'waiting') return { ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' };
+  // C3 + P0-1: same socket joining again must not duplicate its player record
+  // AND must not overwrite another member's seat token with a different nickname.
+  const existingSelf = room.players.find((p) => p.id === socketId);
+  const cleanNickname = data.nickname.trim();
+  if (existingSelf) {
+    if (existingSelf.nickname.trim().toLowerCase() !== cleanNickname.toLowerCase()) {
+      return { ok: false, error: 'Kamu sudah bergabung di ruang ini!' };
+    }
+    return { ok: true, room };
+  }
   if (room.players.length >= maxSlotsForRoom(room)) return { ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' };
-  // C3: same socket trying to join twice (e.g. user has the room open in
-  // two tabs) would otherwise push a second player record under the same id.
-  // When one tab disconnects, processPlayerExit (formerly handlePlayerExit)
-  // would remove the player that
-  // BOTH tabs were rendering, and the surviving tab loses its membership.
-  // M-1: must stay ABOVE the nickname check — a re-join from the same socket
-  // legitimately repeats its own nickname and must still succeed.
-  if (room.players.some(p => p.id === socketId)) return { ok: true, room };
   // Defensive: if the index already maps this socket to this room, the
   // membership is in sync; return current state without pushing.
   if (SOCKET_TO_ROOM.get(socketId) === room.id) return { ok: true, room };
-  const cleanNickname = data.nickname.trim();
   // M-1: reject a nickname another member already holds (trimmed, case-insensitive)
   if (room.players.some(p => p.nickname.trim().toLowerCase() === cleanNickname.toLowerCase())) {
     return { ok: false, error: 'Nickname sudah dipakai di ruang ini!' };
@@ -238,10 +277,11 @@ export function joinRoom(pin: string, data: { nickname: string; color: string; e
 
   room.players.push(player);
   SOCKET_TO_ROOM.set(socketId, room.id);
+  EMPTY_ROOM_SINCE.delete(room.id);
   return { ok: true, room };
 }
 
-export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player } {
+export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player; wasFinishedEmptied?: boolean } {
   const room = findByPlayer(socketId);
   if (!room) return {};
 
@@ -261,6 +301,8 @@ export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player
     ROOMS.delete(room.id);
     if (PIN_TO_ROOM.get(room.pin) === room.id) PIN_TO_ROOM.delete(room.pin);
     clearRoomSeatTokens(room.id);
+    EMPTY_ROOM_SINCE.delete(room.id);
+    clearRoomPendingExits(room.id);
     return { roomId: room.id };
   }
 
@@ -275,20 +317,20 @@ export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player
   }
 
   // Clean up empty rooms — EXCEPT 'finished' rooms, which the F9 rejoin flow
-  // depends on staying alive. The host who finishes a game can still be in
-  // the lobby (winner modal) and may want to play again from the same PIN;
-  // auto-deleting a finished room the moment it empties stranded them on a
-  // "Kode ruang tidak valid" error after leave → rejoin. Reset to 'waiting'
-  // so the next room:join via findByPin (which only matches 'waiting' rooms)
-  // admits the same player back into the same room.
+  // depends on staying alive briefly (EMPTY_ROOM_TTL_MS, or evicted first if
+  // MAX_ROOMS is reached). Reset to 'waiting' so the next room:join via
+  // findByPin admits the returning player back into the same room.
   if (room.players.length === 0) {
     if (room.state === 'finished') {
       room.state = 'waiting';
-      return { roomId: room.id };
+      EMPTY_ROOM_SINCE.set(room.id, Date.now());
+      return { roomId: room.id, wasFinishedEmptied: true };
     }
     ROOMS.delete(room.id);
     if (PIN_TO_ROOM.get(room.pin) === room.id) PIN_TO_ROOM.delete(room.pin);
     clearRoomSeatTokens(room.id);
+    EMPTY_ROOM_SINCE.delete(room.id);
+    clearRoomPendingExits(room.id);
     return { roomId: room.id };
   }
 
@@ -300,7 +342,7 @@ export function leaveRoom(socketId: string): { roomId?: string; newHost?: Player
 
 export function toggleReady(socketId: string, ready: boolean): Room | null {
   const room = findByPlayer(socketId);
-  if (!room) return null;
+  if (!room || room.state !== 'waiting') return null;
 
   const player = room.players.find(p => p.id === socketId);
   if (player) player.isReady = ready;
@@ -463,13 +505,15 @@ export function reattachPlayer(
   nickname: string,
   pin: string,
   seatToken?: string,
+  beforeRebind?: () => void,
 ): { room: Room; player: Player; oldSocketId: string } | null {
   const room = findByPin(pin);
   if (!room) return null;
   if (room.state !== 'waiting') return null;
   const existing = room.players.find(p => p.nickname === nickname);
-  if (!existing) return null;
+  if (!existing || existing.isBot) return null;
   if (!verifySeatToken(room.id, existing.nickname, seatToken)) return null;
+  beforeRebind?.();
   const oldSocketId = existing.id;
   // If the old id is still in the index (e.g. a stale entry from a prior
   // socket that never had its leave handler run), clear it.
@@ -540,4 +584,6 @@ export function deleteRoom(roomId: string): void {
   }
   ROOMS.delete(roomId);
   clearRoomSeatTokens(roomId);
+  EMPTY_ROOM_SINCE.delete(roomId);
+  clearRoomPendingExits(roomId);
 }

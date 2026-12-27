@@ -79,12 +79,11 @@ function generateAutoPlacement(): { grid: string[][]; ships: Ship[] } {
 // when both fleets exist the match flips to 'playing' with the stored opening
 // turn; otherwise the waiting player gets a turn hint so their UI can prompt
 // them. Previously duplicated at the tail of autoPlace only.
-function finishPlacement(state: SeaBattleState, events: GameEvent[], playerId: string): void {
+function finishPlacement(state: SeaBattleState, events: GameEvent[]): void {
   if (state.ships1.length > 0 && state.ships2.length > 0) {
     state.phase = 'playing';
     events.push({ type: 'gameStart', data: { firstTurn: state.currentTurn } });
   }
-  void playerId;
 }
 
 export class SeaBattleEngine extends BaseGame {
@@ -140,7 +139,7 @@ export class SeaBattleEngine extends BaseGame {
         return { newState: state, events: [{ type: 'error', data: { message } }] };
       }
 
-      finishPlacement(state, events, playerId);
+      finishPlacement(state, events);
       return { newState: { ...state }, events };
     }
 
@@ -229,7 +228,7 @@ export class SeaBattleEngine extends BaseGame {
       }
       if (isP1) state.ships1 = ships; else state.ships2 = ships;
       events.push({ type: 'shipsPlaced', data: { playerId } });
-      finishPlacement(state, events, playerId);
+      finishPlacement(state, events);
       return { newState: { ...state }, events };
     }
 
@@ -261,6 +260,14 @@ export class SeaBattleEngine extends BaseGame {
       const targetGrid = playerId === state.player1Id ? 'grid2' : 'grid1';
       const targetShips = playerId === state.player1Id ? 'ships2' : 'ships1';
 
+      const targetShipsArr = state[targetShips];
+      // C1 + P1-9: guard against empty fleet BEFORE mutating grid/ship hits —
+      // Array.every returns true for [], which would give an instant win on the
+      // first shot, and mutating prior to the check leaves the board corrupted.
+      if (targetShipsArr.length === 0) {
+        return { newState: state, events: [{ type: 'error', data: { message: 'Fleet not ready' } }] };
+      }
+
       // Check if already fired there
       const cellValue = state[targetGrid][row]?.[col];
       if (cellValue !== ' ' && cellValue !== 'S') {
@@ -275,7 +282,7 @@ export class SeaBattleEngine extends BaseGame {
         if (row1) row1[col] = 'H';
         hit = true;
 
-        for (const ship of state[targetShips]) {
+        for (const ship of targetShipsArr) {
           if (ship.cells.some(([r, c]) => r === row && c === col)) {
             ship.hits++;
             if (ship.hits === ship.cells.length) {
@@ -294,12 +301,6 @@ export class SeaBattleEngine extends BaseGame {
         data: { playerId, row, col, hit, sunkShip },
       });
 
-      const targetShipsArr = state[targetShips];
-      // C1: guard against empty fleet — Array.every returns true for [], which
-      // would give an instant win on the first shot if auto-placement failed.
-      if (targetShipsArr.length === 0) {
-        return { newState: state, events: [{ type: 'error', data: { message: 'Fleet not ready' } }] };
-      }
       const allSunk = targetShipsArr.every(ship => ship.hits >= ship.cells.length);
       if (allSunk) {
         state.winner = playerId;

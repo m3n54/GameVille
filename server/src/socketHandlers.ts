@@ -1,3 +1,4 @@
+import { isIP } from 'net';
 import { createInstance, validateGameComposition } from './games/base';
 import {
   GAMES,
@@ -39,7 +40,9 @@ import {
   validatePlayer,
   resetRoomForNewGame,
   reattachPlayer,
+  findByPin,
   findRoomByPin,
+  maxSlotsForRoom,
   takePendingExitByNickname,
   rebindSocketIndex,
   issueSeatToken,
@@ -65,7 +68,7 @@ type IO = IOServer;
 // `data.pin` / `callback(...)` on malformed or missing payloads were exactly
 // such throws, reachable by any raw client (CORS admits requests without an
 // Origin header). Every listener below is registered through this wrapper.
-function safeHandler<A extends unknown[]>(
+export function safeHandler<A extends unknown[]>(
   name: string,
   socket: GameSocket,
   fn: (...args: A) => void,
@@ -75,6 +78,17 @@ function safeHandler<A extends unknown[]>(
       fn(...args);
     } catch (err) {
       console.error(`[Handler:${name}]`, err);
+      const lastArg = args[args.length - 1];
+      if (typeof lastArg === 'function') {
+        try {
+          (lastArg as (ack: { ok: false; error: string }) => void)({
+            ok: false,
+            error: 'Terjadi kesalahan internal',
+          });
+        } catch (ackErr) {
+          console.error(`[Handler:${name}:ack]`, ackErr);
+        }
+      }
       socket.emit('room:error', { message: 'Terjadi kesalahan internal' });
     }
   };
@@ -86,10 +100,54 @@ function safeHandler<A extends unknown[]>(
 // shared Room object is broadcast to every client).
 const GAME_TYPES: readonly GameType[] = ['snakes-ladders', 'hangman', 'sea-battle', 'minesweeper', 'juragan-kota'];
 
-function clientIpKey(socket: GameSocket): string | null {
-  if (process.env.VITEST) return null;
+function firstHeaderValue(raw: string | string[] | undefined): string | undefined {
+  return Array.isArray(raw) ? raw[0] : raw;
+}
+
+function extractValidIp(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate = trimmed.startsWith('[') && trimmed.endsWith(']')
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  return isIP(candidate) !== 0 ? candidate : null;
+}
+
+function isLoopbackIp(ip: string): boolean {
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+export function clientIpKey(
+  socket: Pick<GameSocket, 'handshake'>,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (env.VITEST) return null;
+  const trustProxy = env.TRUST_PROXY === 'true' || env.TRUST_PROXY === '1';
+  const isProd = env.NODE_ENV === 'production';
+
+  if (trustProxy) {
+    const headers = socket.handshake.headers;
+    const cfIp = extractValidIp(firstHeaderValue(headers['cf-connecting-ip']));
+    if (cfIp) {
+      if (!isProd && isLoopbackIp(cfIp)) return null;
+      return cfIp;
+    }
+    const xffRaw = firstHeaderValue(headers['x-forwarded-for']);
+    if (xffRaw) {
+      for (const part of xffRaw.split(',')) {
+        const parsed = extractValidIp(part);
+        if (parsed) {
+          if (!isProd && isLoopbackIp(parsed)) return null;
+          return parsed;
+        }
+      }
+    }
+  }
+
   const raw = socket.handshake.address;
-  if (!raw || raw === '127.0.0.1' || raw === '::1' || raw === '::ffff:127.0.0.1') return null;
+  if (!raw) return null;
+  if (!isProd && isLoopbackIp(raw)) return null;
   return raw;
 }
 
@@ -177,12 +235,8 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
       const room = findRoomByPin(data.pin.trim());
-      if (!room) {
-        callback({ ok: false, error: 'Ruang tidak ditemukan' });
-        return;
-      }
-      if (!room.isPublic) {
-        callback({ ok: false, error: 'Ruang ini bersifat privat' });
+      if (!room || !room.isPublic) {
+        callback({ ok: false, error: 'Ruang tidak ditemukan atau tidak dapat ditonton' });
         return;
       }
       if (room.state === 'waiting') {
@@ -214,7 +268,7 @@ export function registerSocketHandlers(io: IO): void {
       let timerMeta: ReturnType<typeof getTurnTimerMeta> = null;
       const instance = GAMES.get(room.id);
       const engine = engines[room.gameType ?? ''];
-      if (instance && engine && (room.state === 'playing' || room.state === 'finished')) {
+      if (instance && engine && room.state === 'playing') {
         gameSnapshot = stateForSpectator(instance.gameType, instance.state);
         turnPlayerId = computeNextTurnId(instance) ?? undefined;
         timerMeta = getTurnTimerMeta(instance);
@@ -258,20 +312,23 @@ export function registerSocketHandlers(io: IO): void {
       }
 
       // P1-1: prevent multi-room membership corruption on the singleton socket.
+      let exitedPrevRoom = false;
       const prevRoom = findByPlayer(socket.id);
       if (prevRoom) {
         if (prevRoom.state === 'playing') {
           ack({ ok: false, error: 'Keluar dari permainan aktif terlebih dahulu' });
           return;
         }
-        processPlayerExit(io, socket.id, { immediate: true });
         socket.leave(prevRoom.id);
+        processPlayerExit(io, socket.id, { immediate: true });
+        exitedPrevRoom = true;
       }
 
       let room: Room;
       try {
         room = createRoom(data, socket.id);
       } catch (err) {
+        if (exitedPrevRoom) broadcastPublicRooms();
         ack({ ok: false, error: err instanceof Error ? err.message : 'Gagal membuat ruang' });
         return;
       }
@@ -306,24 +363,39 @@ export function registerSocketHandlers(io: IO): void {
         return;
       }
 
-      // P1-1: leave any different room before joining the new one.
+      // P1-1 + P2-5: pre-validate target room before exiting prevRoom so a bad
+      // PIN or taken nickname never ejects the player from their current room.
+      let exitedPrevRoom = false;
       const prevRoom = findByPlayer(socket.id);
       if (prevRoom && prevRoom.pin !== data.pin) {
         if (prevRoom.state === 'playing') {
           ack({ ok: false, error: 'Keluar dari permainan aktif terlebih dahulu' });
           return;
         }
-        processPlayerExit(io, socket.id, { immediate: true });
+        const targetRoom = findByPin(data.pin);
+        if (!targetRoom || targetRoom.state !== 'waiting' || targetRoom.players.length >= maxSlotsForRoom(targetRoom)) {
+          ack({ ok: false, error: 'Kode ruang tidak valid atau ruang sudah penuh!' });
+          return;
+        }
+        const cleanTargetNick = data.nickname.trim().toLowerCase();
+        if (targetRoom.players.some((p) => p.nickname.trim().toLowerCase() === cleanTargetNick)) {
+          ack({ ok: false, error: 'Nickname sudah dipakai di ruang ini!' });
+          return;
+        }
         socket.leave(prevRoom.id);
+        processPlayerExit(io, socket.id, { immediate: true });
+        exitedPrevRoom = true;
       }
 
       const result = joinRoom(data.pin, data, socket.id);
       if (!result.ok) {
+        if (exitedPrevRoom) broadcastPublicRooms();
         ack({ ok: false, error: result.error });
         return;
       }
       const room = result.room;
-      const cleanNickname = data.nickname.trim();
+      const member = room.players.find((p) => p.id === socket.id);
+      const cleanNickname = member ? member.nickname : data.nickname.trim();
       const seatToken = issueSeatToken(room.id, cleanNickname);
       leaveSpectatingIfAny(socket);
       socket.join(room.id);
@@ -337,8 +409,16 @@ export function registerSocketHandlers(io: IO): void {
     }));
 
     socket.on('room:returnToLobby', safeHandler('room:returnToLobby', socket, () => {
+      if (!allowEvent(`return:${socket.id}`, 5, 10_000)) {
+        socket.emit('room:error', { message: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
       const room = findByPlayer(socket.id);
       if (!room || room.state !== 'finished') return;
+      if (room.hostId !== socket.id) {
+        socket.emit('room:error', { message: 'Hanya host yang bisa mengembalikan ruang ke lobby' });
+        return;
+      }
       const reset = resetRoomForNewGame(room.id);
       cancelBotTurn(room.id);
       GAMES.delete(room.id);
@@ -361,8 +441,10 @@ export function registerSocketHandlers(io: IO): void {
     // connections, never a deliberate "Keluar".
     socket.on('room:leave', safeHandler('room:leave', socket, (callback?: (ack: { ok: boolean }) => void) => {
       const room = findByPlayer(socket.id);
-      if (claimExit(socket)) processPlayerExit(io, socket.id, { immediate: true });
+      // P0-2: leave Socket.IO room BEFORE processPlayerExit emits player:update
+      // so the departing socket never receives its old room's player list back.
       if (room) socket.leave(room.id);
+      if (claimExit(socket)) processPlayerExit(io, socket.id, { immediate: true });
       socket.data.nickname = undefined;
       broadcastPublicRooms();
       if (typeof callback === 'function') callback({ ok: true });
@@ -401,9 +483,22 @@ export function registerSocketHandlers(io: IO): void {
         : undefined;
 
       let memberRoom = findByPlayer(socket.id);
+      if (memberRoom && memberRoom.pin !== data.pin && memberRoom.state === 'playing') {
+        callback({ ok: false, error: 'Keluar dari permainan aktif terlebih dahulu' });
+        return;
+      }
+      const prevRoomToExit = memberRoom && memberRoom.pin !== data.pin ? memberRoom : undefined;
+      const exitPrevRoom = prevRoomToExit
+        ? () => {
+            socket.leave(prevRoomToExit.id);
+            processPlayerExit(io, socket.id, { immediate: true });
+            broadcastPublicRooms();
+          }
+        : undefined;
+
       if ((!memberRoom || memberRoom.pin !== data.pin) && data.pin) {
         if (nickname && seatToken) {
-          const reattach = reattachPlayer(socket.id, nickname, data.pin, seatToken);
+          const reattach = reattachPlayer(socket.id, nickname, data.pin, seatToken, exitPrevRoom);
           if (reattach) {
             memberRoom = reattach.room;
             if (reattach.oldSocketId !== socket.id) {
@@ -420,7 +515,7 @@ export function registerSocketHandlers(io: IO): void {
       // R1 (audit H-3): mid-game seat restore. Requires matching seatToken so
       // another player cannot hijack a disconnected seat using public nicknames.
       if ((!memberRoom || memberRoom.pin !== data.pin) && data.pin && nickname && seatToken) {
-        const restored = restoreMidGameSeat(io, socket, data.pin, nickname, seatToken);
+        const restored = restoreMidGameSeat(io, socket, data.pin, nickname, seatToken, exitPrevRoom);
         if (restored) {
           memberRoom = restored;
           leaveSpectatingIfAny(socket);
@@ -456,6 +551,7 @@ export function registerSocketHandlers(io: IO): void {
     }));
 
     socket.on('player:ready', safeHandler('player:ready', socket, (data) => {
+      if (!allowEvent(`ready:${socket.id}`, 15, 10_000)) return;
       // S1: `data.ready` on a missing payload used to throw inside the listener
       // (uncaughtException → dead process). Tolerate only well-formed input.
       if (!data || typeof data.ready !== 'boolean') return;
@@ -508,6 +604,10 @@ export function registerSocketHandlers(io: IO): void {
     }));
 
     socket.on('game:start', safeHandler('game:start', socket, () => {
+      if (!allowEvent(`start:${socket.id}`, 5, 10_000)) {
+        socket.emit('room:error', { message: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
       const roomData = findByPlayer(socket.id);
       if (!roomData) {
         socket.emit('room:error', { message: 'Kamu belum bergabung di ruang manapun' });
@@ -557,6 +657,10 @@ export function registerSocketHandlers(io: IO): void {
 
     // WS-E: 1-click rematch from finished game
     socket.on('game:rematch', safeHandler('game:rematch', socket, () => {
+      if (!allowEvent(`rematch:${socket.id}`, 5, 10_000)) {
+        socket.emit('room:error', { message: 'Terlalu banyak percobaan. Coba lagi nanti.' });
+        return;
+      }
       const roomData = findByPlayer(socket.id);
       if (!roomData) {
         socket.emit('room:error', { message: 'Kamu belum bergabung di ruang manapun' });
@@ -641,7 +745,7 @@ export function registerSocketHandlers(io: IO): void {
       try {
         result = engine.handleAction(instance.state, socket.id, data);
         instance.state = result.newState;
-        if (result.events.some((e) => e.type !== 'error')) {
+        if (data.type !== 'jk:moveWildcard' && result.events.some((e) => e.type !== 'error')) {
           instance.lastActionAt = Date.now();
         }
       } catch (err) {
@@ -673,6 +777,7 @@ export function registerSocketHandlers(io: IO): void {
     }));
 
     socket.on('game:select', safeHandler('game:select', socket, (data) => {
+      if (!allowEvent(`select:${socket.id}`, 15, 10_000)) return;
       // S1: `data.gameType` on a missing payload used to throw inside the
       // listener; validate object shape + runtime allow-list before writing
       // anything into the shared Room.
@@ -769,17 +874,19 @@ function restoreMidGameSeat(
   pin: string,
   nickname: string,
   seatToken: string,
+  beforeRebind?: () => void,
 ): Room | null {
   const room = findRoomByPin(pin);
   if (!room || room.state !== 'playing') return null;
   const player = room.players.find((p) => p.nickname === nickname);
-  if (!player) return null;
+  if (!player || player.isBot) return null;
   // Verify secret seat token BEFORE consuming the pending exit so a spoofed
   // request cannot burn the legitimate player's recovery window.
   if (!verifySeatToken(room.id, player.nickname, seatToken)) return null;
   const pending = takePendingExitByNickname(room.id, nickname);
   if (!pending) return null;
 
+  beforeRebind?.();
   const oldId = pending.socketId;
   player.id = socket.id;
   if (room.hostId === oldId) {
@@ -798,10 +905,18 @@ function restoreMidGameSeat(
 
   socket.data.nickname = nickname;
   socket.data.exited = false;
+  socket.join(room.id);
   const audience = io.to(room.id).to(spectatorChannel(room.id));
   audience.emit('player:update', room.players);
   if (instance) {
+    broadcastGameState(io, instance, stateForClient, {
+      isPerPlayer: isPerPlayerGame(instance.gameType),
+      projectSpectatorState: stateForSpectator,
+    });
     const currentTurnId = computeNextTurnId(instance);
+    if (currentTurnId === socket.id) {
+      instance.lastActionAt = Date.now();
+    }
     if (currentTurnId) {
       const timerMeta = getTurnTimerMeta(instance);
       audience.emit('game:action', {
@@ -841,6 +956,7 @@ function launchGame(io: IO, roomData: Room, onLaunched?: () => void): void {
 
   // Notify all players and spectators
   const audience = io.to(roomData.id).to(spectatorChannel(roomData.id));
+  audience.emit('room:state', roomData);
   audience.emit('game:started', roomData.gameType!);
   broadcastGameState(io, instance, stateForClient, {
     isPerPlayer: isPerPlayerGame(instance.gameType),

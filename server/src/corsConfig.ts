@@ -66,13 +66,18 @@ export function parseCorsOrigins(raw?: string): string[] {
     .filter(Boolean);
 }
 
-export function extractRequestHost(headers: IncomingHttpHeaders): string | undefined {
-  const forwardedRaw = headers['x-forwarded-host'];
-  const forwarded = Array.isArray(forwardedRaw) ? forwardedRaw[0] : forwardedRaw;
-  const firstForwarded = forwarded?.split(',')[0]?.trim();
+export function extractRequestHost(
+  headers: IncomingHttpHeaders,
+  trustProxy = false,
+): string | undefined {
+  if (trustProxy) {
+    const forwardedRaw = headers['x-forwarded-host'];
+    const forwarded = Array.isArray(forwardedRaw) ? forwardedRaw[0] : forwardedRaw;
+    const firstForwarded = forwarded?.split(',')[0]?.trim();
 
-  if (firstForwarded) {
-    return VALID_HOST_RE.test(firstForwarded) ? firstForwarded.toLowerCase() : undefined;
+    if (firstForwarded) {
+      return VALID_HOST_RE.test(firstForwarded) ? firstForwarded.toLowerCase() : undefined;
+    }
   }
 
   const hostRaw = headers.host;
@@ -81,12 +86,35 @@ export function extractRequestHost(headers: IncomingHttpHeaders): string | undef
   return host.toLowerCase();
 }
 
-export function extractRequestProto(headers: IncomingHttpHeaders): 'http' | 'https' | undefined {
+export function extractRequestProto(
+  headers: IncomingHttpHeaders,
+  trustProxy = false,
+): 'http' | 'https' | undefined {
+  if (!trustProxy) return undefined;
   const raw = headers['x-forwarded-proto'];
   const firstHeader = Array.isArray(raw) ? raw[0] : raw;
   const proto = firstHeader?.split(',')[0]?.trim().toLowerCase();
   if (proto === 'http' || proto === 'https') return proto;
   return undefined;
+}
+
+function matchesWildcardOrigin(parsed: URL, allowed: string): boolean {
+  if (!allowed.startsWith('https://')) return false;
+  const patternHost = allowed.slice('https://'.length);
+  const starIdx = patternHost.indexOf('*');
+  if (starIdx === -1 || patternHost.indexOf('*', starIdx + 1) !== -1) return false;
+  if (parsed.protocol !== 'https:' || parsed.port !== '') return false;
+
+  const prefix = patternHost.slice(0, starIdx).toLowerCase();
+  const suffix = patternHost.slice(starIdx + 1).toLowerCase();
+  // Require the wildcard to appear within the leftmost single DNS label
+  // (e.g., `https://*.domain.tld` or `https://game-ville-neon-*.vercel.app`).
+  if (!suffix.startsWith('.') || suffix.length < 3 || prefix.includes('.')) return false;
+
+  const host = parsed.hostname.toLowerCase();
+  if (!host.startsWith(prefix) || !host.endsWith(suffix)) return false;
+  const matched = host.slice(prefix.length, host.length - suffix.length);
+  return matched.length > 0 && !matched.includes('.');
 }
 
 export function isOriginAllowed(
@@ -105,14 +133,8 @@ export function isOriginAllowed(
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
 
   const matchesList = allowedOrigins.some((allowed) => {
-    if (allowed.startsWith('https://*.')) {
-      if (parsed.protocol !== 'https:' || parsed.port !== '') return false;
-      const baseDomain = allowed.slice('https://*.'.length);
-      return (
-        baseDomain.length > 0 &&
-        parsed.hostname.endsWith(`.${baseDomain}`) &&
-        parsed.hostname.length > baseDomain.length + 1
-      );
+    if (allowed.includes('*')) {
+      return matchesWildcardOrigin(parsed, allowed);
     }
     return allowed === origin;
   });
@@ -149,7 +171,64 @@ function isBackendOwnedPath(pathname: string): boolean {
   );
 }
 
-export function createInternalProxyMiddleware(nextInternalUrl: string): RequestHandler {
+export interface InternalProxyOptions {
+  trustProxy?: boolean;
+}
+
+export function checkUpstreamHealth(nextInternalUrl: string, timeoutMs = 1500): Promise<boolean> {
+  let upstream: URL;
+  try {
+    upstream = new URL(nextInternalUrl);
+  } catch {
+    return Promise.resolve(false);
+  }
+  if (upstream.protocol !== 'http:' && upstream.protocol !== 'https:') {
+    return Promise.resolve(false);
+  }
+  const doRequest = upstream.protocol === 'https:' ? httpsRequest : httpRequest;
+  const port = upstream.port
+    ? parseInt(upstream.port, 10)
+    : upstream.protocol === 'https:'
+      ? 443
+      : 80;
+  const path = upstream.pathname && upstream.pathname !== '/' ? upstream.pathname : '/';
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+
+    const req = doRequest(
+      {
+        hostname: upstream.hostname,
+        port,
+        method: 'HEAD',
+        path,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        res.resume();
+        const code = res.statusCode ?? 500;
+        finish(code >= 200 && code < 500);
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on('error', () => finish(false));
+    req.end();
+  });
+}
+
+export function createInternalProxyMiddleware(
+  nextInternalUrl: string,
+  options: InternalProxyOptions = {},
+): RequestHandler {
+  const trustProxy = options.trustProxy === true;
   const upstream = new URL(nextInternalUrl);
   if (upstream.protocol !== 'http:' && upstream.protocol !== 'https:') {
     throw new Error(`Unsupported NEXT_INTERNAL_URL protocol: ${upstream.protocol}`);
@@ -179,10 +258,20 @@ export function createInternalProxyMiddleware(nextInternalUrl: string): RequestH
         forwardedHeaders[key] = value;
       }
     }
-    if (!forwardedHeaders['x-forwarded-host'] && req.headers.host) {
-      forwardedHeaders['x-forwarded-host'] = req.headers.host;
-    }
-    if (!forwardedHeaders['x-forwarded-proto']) {
+    if (trustProxy) {
+      if (!forwardedHeaders['x-forwarded-host'] && req.headers.host) {
+        forwardedHeaders['x-forwarded-host'] = req.headers.host;
+      }
+      if (!forwardedHeaders['x-forwarded-proto']) {
+        forwardedHeaders['x-forwarded-proto'] = req.protocol;
+      }
+    } else {
+      // P0-4: never forward untrusted client-supplied X-Forwarded-* headers to Next.js
+      delete forwardedHeaders['x-forwarded-host'];
+      delete forwardedHeaders['x-forwarded-proto'];
+      if (req.headers.host) {
+        forwardedHeaders['x-forwarded-host'] = req.headers.host;
+      }
       forwardedHeaders['x-forwarded-proto'] = req.protocol;
     }
     forwardedHeaders.host = upstream.host;
