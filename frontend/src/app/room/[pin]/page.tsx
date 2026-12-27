@@ -452,11 +452,7 @@ function RoomPageContent() {
             <ChatBox socket={socket!} myNickname={myNickname} myId={myId!} />
           )}
           <EmojiReactions socket={socket!} />
-          {isSpectator ? (
-            <Button variant="ghost" onClick={handleLeaveSpectate}>
-              ← Keluar Menonton
-            </Button>
-          ) : (
+          {!isSpectator && (
             <Button variant="ghost" onClick={() => { setGameActive(false); handleLeave(); }}>
               ← Keluar
             </Button>
@@ -581,14 +577,17 @@ function RoomPageContent() {
                   <CopyRoomActions pin={pin} />
                 </div>
                 {isHost ? (
-                  <Button
-                    size="sm"
-                    variant={room.isPublic ? 'secondary' : 'ghost'}
+                  <button
+                    type="button"
                     onClick={() => setRoomVisibility(!room.isPublic)}
-                    className="border border-gray-200 shrink-0"
+                    className={`px-3 py-1.5 rounded-full text-xs font-bold border transition-colors shrink-0 ${
+                      room.isPublic
+                        ? 'bg-sky-600 hover:bg-sky-700 text-white border-sky-700 shadow-sm'
+                        : 'bg-gray-100 hover:bg-gray-200 text-cute-text border-gray-300'
+                    }`}
                   >
                     {room.isPublic ? '🌐 Ruang Publik' : '🔒 Ruang Privat'}
-                  </Button>
+                  </button>
                 ) : (
                   <span className="inline-flex items-center px-3 py-1.5 rounded-full text-xs font-bold bg-gray-100 text-cute-muted shrink-0">
                     {room.isPublic ? '🌐 Publik' : '🔒 Privat'}

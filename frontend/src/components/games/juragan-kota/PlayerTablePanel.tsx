@@ -150,7 +150,7 @@ export default function PlayerTablePanel({
               return (
                 <div
                   key={`${set.color}-${setIdx}`}
-                  className={`rounded-xl border-2 overflow-hidden bg-white transition-all ${
+                  className={`min-w-[148px] rounded-xl border-2 overflow-hidden bg-white transition-all ${
                     canPickSet
                       ? 'border-red-400 ring-2 ring-red-200'
                       : complete
@@ -160,27 +160,27 @@ export default function PlayerTablePanel({
                 >
                   {/* District set header */}
                   <div
-                    className="flex items-center justify-between gap-1 px-2.5 py-1.5 text-white"
+                    className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5 text-white"
                     style={{ backgroundColor: meta.hex }}
                   >
-                    <div className="flex items-center gap-1 min-w-0">
-                      <span aria-hidden="true" className="text-xs">
+                    <div className="flex items-center gap-1">
+                      <span aria-hidden="true" className="text-xs shrink-0">
                         {meta.emoji}
                       </span>
-                      <span className="text-xs font-extrabold truncate drop-shadow-[0_1px_1px_rgba(0,0,0,0.35)]">
+                      <span className="text-xs font-extrabold whitespace-nowrap drop-shadow-[0_1px_1px_rgba(0,0,0,0.35)]">
                         {meta.shortLabel}
                       </span>
-                      <span className="text-[10px] font-bold opacity-95">
+                      <span className="text-[10px] font-bold opacity-95 shrink-0">
                         ({set.cards.length}/{meta.required})
                       </span>
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      <span className="px-1.5 py-0.5 rounded-full bg-black/20 text-[10px] font-extrabold">
+                      <span className="px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] font-extrabold whitespace-nowrap">
                         Sewa {rent}M
                       </span>
                       {complete && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-amber-300 text-amber-950 text-[9px] font-black tracking-wide">
+                        <span className="px-1.5 py-0.5 rounded-full bg-amber-300 text-amber-950 text-[9px] font-black tracking-wide whitespace-nowrap">
                           LENGKAP ★
                         </span>
                       )}
